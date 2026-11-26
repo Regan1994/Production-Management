@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS model_master (
     model_name TEXT NOT NULL,
     model_code TEXT NOT NULL UNIQUE,
     serial_prefix TEXT NOT NULL DEFAULT '',
+    pairing_role TEXT NOT NULL DEFAULT 'none' CHECK(pairing_role IN ('none','body','tailstock')),
+    pairing_group TEXT,
     description TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -137,6 +139,9 @@ CREATE TABLE IF NOT EXISTS production_machine (
     completed_at TEXT NOT NULL,
     painted_at TEXT,
     note TEXT,
+    center_height_microns INTEGER,
+    center_height_measured_at TEXT,
+    center_height_measured_by TEXT,
     source_job_run_id TEXT REFERENCES job_run(job_run_id),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -174,6 +179,23 @@ CREATE TABLE IF NOT EXISTS machine_assignment (
     assigned_by TEXT NOT NULL
 );
 
+-- A verified one-to-one body/tailstock match.  The recorded heights are
+-- snapshots so a later measurement correction does not rewrite history.
+CREATE TABLE IF NOT EXISTS machine_pairing (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    body_machine_id INTEGER NOT NULL REFERENCES production_machine(id),
+    tailstock_machine_id INTEGER NOT NULL REFERENCES production_machine(id),
+    body_assignment_id INTEGER NOT NULL REFERENCES machine_assignment(id) ON DELETE CASCADE,
+    tailstock_assignment_id INTEGER NOT NULL REFERENCES machine_assignment(id) ON DELETE CASCADE,
+    body_center_height_microns INTEGER NOT NULL,
+    tailstock_center_height_microns INTEGER NOT NULL,
+    height_difference_microns INTEGER NOT NULL,
+    paired_at TEXT NOT NULL,
+    paired_by TEXT NOT NULL,
+    unpaired_at TEXT,
+    unpaired_reason TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_job_run_status ON job_run(status);
 CREATE INDEX IF NOT EXISTS idx_job_run_created_at ON job_run(created_at);
 CREATE INDEX IF NOT EXISTS idx_job_run_model ON job_run(model_code_snapshot);
@@ -184,6 +206,8 @@ CREATE INDEX IF NOT EXISTS idx_production_machine_model ON production_machine(mo
 CREATE INDEX IF NOT EXISTS idx_sales_order_line_order ON sales_order_line(order_id);
 CREATE INDEX IF NOT EXISTS idx_machine_assignment_line ON machine_assignment(order_line_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_active_machine_assignment ON machine_assignment(machine_id) WHERE unassigned_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_body_pairing ON machine_pairing(body_machine_id) WHERE unpaired_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_tailstock_pairing ON machine_pairing(tailstock_machine_id) WHERE unpaired_at IS NULL;
 """
 
 
@@ -247,6 +271,8 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (11, utc_now()))
     migrate_production_machine_notes(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (12, utc_now()))
+    migrate_center_height_pairing(db)
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (13, utc_now()))
     if needs_batch_mode_migration:
         db.execute("UPDATE app_settings SET value='batch', updated_at=? WHERE key='batch_scan_mode'", (utc_now(),))
     db.execute(
@@ -321,6 +347,44 @@ def migrate_production_machine_notes(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(production_machine)")}
     if "note" not in columns:
         db.execute("ALTER TABLE production_machine ADD COLUMN note TEXT")
+
+
+def migrate_center_height_pairing(db):
+    """Add centre-height capture and model pairing metadata without touching history."""
+    model_columns = {row["name"] for row in db.execute("PRAGMA table_info(model_master)").fetchall()}
+    if "pairing_role" not in model_columns:
+        db.execute("ALTER TABLE model_master ADD COLUMN pairing_role TEXT NOT NULL DEFAULT 'none'")
+    if "pairing_group" not in model_columns:
+        db.execute("ALTER TABLE model_master ADD COLUMN pairing_group TEXT")
+
+    machine_columns = {row["name"] for row in db.execute("PRAGMA table_info(production_machine)").fetchall()}
+    if "center_height_microns" not in machine_columns:
+        db.execute("ALTER TABLE production_machine ADD COLUMN center_height_microns INTEGER")
+    if "center_height_measured_at" not in machine_columns:
+        db.execute("ALTER TABLE production_machine ADD COLUMN center_height_measured_at TEXT")
+    if "center_height_measured_by" not in machine_columns:
+        db.execute("ALTER TABLE production_machine ADD COLUMN center_height_measured_by TEXT")
+
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS machine_pairing (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            body_machine_id INTEGER NOT NULL REFERENCES production_machine(id),
+            tailstock_machine_id INTEGER NOT NULL REFERENCES production_machine(id),
+            body_assignment_id INTEGER NOT NULL REFERENCES machine_assignment(id) ON DELETE CASCADE,
+            tailstock_assignment_id INTEGER NOT NULL REFERENCES machine_assignment(id) ON DELETE CASCADE,
+            body_center_height_microns INTEGER NOT NULL,
+            tailstock_center_height_microns INTEGER NOT NULL,
+            height_difference_microns INTEGER NOT NULL,
+            paired_at TEXT NOT NULL,
+            paired_by TEXT NOT NULL,
+            unpaired_at TEXT,
+            unpaired_reason TEXT
+        )
+        """
+    )
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_body_pairing ON machine_pairing(body_machine_id) WHERE unpaired_at IS NULL")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_tailstock_pairing ON machine_pairing(tailstock_machine_id) WHERE unpaired_at IS NULL")
 
 
 def migrate_sales_order_details(db):

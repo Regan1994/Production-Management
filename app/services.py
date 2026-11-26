@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -25,6 +26,7 @@ ASSEMBLY_STAGES = ("旋", "傾", "尾", "組")
 ASSEMBLY_STAGE_CODES = {"旋": "R", "傾": "T", "尾": "B", "組": "A"}
 ASSEMBLY_STAGE_BY_CODE = {code: stage for stage, code in ASSEMBLY_STAGE_CODES.items()}
 ASSEMBLY_STAGE_LABELS = {"旋": "旋轉軸", "傾": "傾斜軸", "尾": "尾座", "組": "組合"}
+PAIRING_ROLES = ("none", "body", "tailstock")
 DEBUG_CLEAR_CHOICES = {
     "production": "報工批次與條碼",
     "scans": "掃描紀錄",
@@ -230,18 +232,34 @@ def set_assembly_worker_active(worker_id, is_active, changed_by="admin"):
     db.commit()
 
 
-def create_model(model_name, model_code=None, description="", operator_name="system", serial_prefix=None):
+def normalize_pairing_role(pairing_role):
+    pairing_role = (pairing_role or "none").strip()
+    if pairing_role not in PAIRING_ROLES:
+        raise ValueError("配對角色不正確")
+    return pairing_role
+
+
+def normalize_pairing_group(pairing_role, pairing_group):
+    pairing_group = (pairing_group or "").strip() or None
+    if pairing_role != "none" and not pairing_group:
+        raise ValueError("本體或尾座機型必須設定配對群組")
+    return pairing_group
+
+
+def create_model(model_name, model_code=None, description="", operator_name="system", serial_prefix=None, pairing_role="none", pairing_group=""):
     model_name = validate_text(model_name, "機型名稱")
     if get_db().execute("SELECT 1 FROM model_master WHERE model_name=? COLLATE NOCASE", (model_name,)).fetchone():
         raise ValueError("機型名稱已存在")
     model_code = validate_code(model_name, "機型名稱") if model_code is None else validate_code(model_code, "機型代碼")
     serial_prefix = validate_code(serial_prefix, "製號字首") if serial_prefix else infer_serial_prefix(model_name, model_code)
+    pairing_role = normalize_pairing_role(pairing_role)
+    pairing_group = normalize_pairing_group(pairing_role, pairing_group)
     db = get_db()
     now = utc_now()
     try:
         cur = db.execute(
-            "INSERT INTO model_master(model_name,model_code,serial_prefix,description,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            (model_name, model_code, serial_prefix, description.strip(), now, now),
+            "INSERT INTO model_master(model_name,model_code,serial_prefix,pairing_role,pairing_group,description,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (model_name, model_code, serial_prefix, pairing_role, pairing_group, description.strip(), now, now),
         )
     except sqlite3.IntegrityError as exc:
         raise ValueError("機型代碼已存在") from exc
@@ -250,7 +268,7 @@ def create_model(model_name, model_code=None, description="", operator_name="sys
     return cur.lastrowid
 
 
-def update_model(model_id, model_name, model_code=None, description="", is_active=True, operator_name="system", serial_prefix=None):
+def update_model(model_id, model_name, model_code=None, description="", is_active=True, operator_name="system", serial_prefix=None, pairing_role="none", pairing_group=""):
     model_name = validate_text(model_name, "機型名稱")
     db = get_db()
     current = db.execute("SELECT model_code FROM model_master WHERE id=?", (model_id,)).fetchone()
@@ -260,11 +278,13 @@ def update_model(model_id, model_name, model_code=None, description="", is_activ
         raise ValueError("機型名稱已存在")
     model_code = validate_code(current["model_code"] if model_code is None else model_code, "機型代碼")
     serial_prefix = validate_code(serial_prefix, "製號字首") if serial_prefix else infer_serial_prefix(model_name, model_code)
+    pairing_role = normalize_pairing_role(pairing_role)
+    pairing_group = normalize_pairing_group(pairing_role, pairing_group)
     try:
-        db.execute("UPDATE model_master SET model_name=?,model_code=?,serial_prefix=?,description=?,is_active=?,updated_at=? WHERE id=?", (model_name, model_code, serial_prefix, description.strip(), int(bool(is_active)), utc_now(), model_id))
+        db.execute("UPDATE model_master SET model_name=?,model_code=?,serial_prefix=?,pairing_role=?,pairing_group=?,description=?,is_active=?,updated_at=? WHERE id=?", (model_name, model_code, serial_prefix, pairing_role, pairing_group, description.strip(), int(bool(is_active)), utc_now(), model_id))
     except sqlite3.IntegrityError as exc:
         raise ValueError("機型代碼已存在") from exc
-    add_audit("update", "model_master", str(model_id), {"model_code": model_code, "is_active": bool(is_active)}, operator_name)
+    add_audit("update", "model_master", str(model_id), {"model_code": model_code, "pairing_role": pairing_role, "pairing_group": pairing_group, "is_active": bool(is_active)}, operator_name)
     db.commit()
 
 
@@ -627,6 +647,182 @@ def list_available_inventory_machines(model_id):
     ).fetchall()
 
 
+def parse_center_height_microns(value):
+    """Convert a required three-decimal millimetre measurement to integer microns."""
+    raw = str(value or "").strip()
+    try:
+        height = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError("中心高度必須是數字，例如 190.002") from exc
+    if height <= 0 or height.as_tuple().exponent < -3:
+        raise ValueError("中心高度必須為正數，且最多輸入小數點後三位")
+    return int(height * 1000)
+
+
+def list_center_height_machines(query=""):
+    """Painted bodies and tailstocks are the only machines measured in this flow."""
+    sync_production_management()
+    params = []
+    where = "pm.painted_at IS NOT NULL AND mm.pairing_role IN ('body','tailstock')"
+    query = (query or "").strip()
+    if query:
+        where += " AND pm.product_serial LIKE ? COLLATE NOCASE"
+        params.append(f"%{query}%")
+    return get_db().execute(
+        f"""
+        SELECT pm.*, mm.pairing_role, mm.pairing_group
+        FROM production_machine pm
+        JOIN model_master mm ON mm.id=pm.model_id
+        WHERE {where}
+        ORDER BY CASE WHEN pm.center_height_microns IS NULL THEN 0 ELSE 1 END,
+                 pm.painted_at, pm.product_serial
+        """,
+        params,
+    ).fetchall()
+
+
+def record_center_height_by_serial(product_serial, center_height, operator_name):
+    product_serial = validate_text(product_serial, "機台製號")
+    microns = parse_center_height_microns(center_height)
+    db = get_db()
+    machine = db.execute(
+        """
+        SELECT pm.*, mm.pairing_role FROM production_machine pm
+        JOIN model_master mm ON mm.id=pm.model_id
+        WHERE pm.product_serial=? COLLATE NOCASE
+        """,
+        (product_serial,),
+    ).fetchone()
+    if not machine:
+        raise ValueError("找不到機台製號")
+    if not machine["painted_at"]:
+        raise ValueError("請先登記噴漆完成後再輸入中心高度")
+    if machine["pairing_role"] not in {"body", "tailstock"}:
+        raise ValueError("此機型未設定為本體或尾座，請先至機型主檔設定配對角色")
+    now = utc_now()
+    db.execute(
+        "UPDATE production_machine SET center_height_microns=?,center_height_measured_at=?,center_height_measured_by=?,updated_at=? WHERE id=?",
+        (microns, now, operator_name or "三次元", now, machine["id"]),
+    )
+    add_audit("measure_center_height", "production_machine", str(machine["id"]), {"center_height_microns": microns}, operator_name)
+    db.commit()
+    return machine
+
+
+def get_tailstock_candidates(body_assignment_id):
+    db = get_db()
+    body = db.execute(
+        """
+        SELECT ma.id AS body_assignment_id, pm.*, mm.pairing_group, so.id AS order_id, so.order_no
+        FROM machine_assignment ma
+        JOIN production_machine pm ON pm.id=ma.machine_id
+        JOIN model_master mm ON mm.id=pm.model_id
+        JOIN sales_order_line sol ON sol.id=ma.order_line_id
+        JOIN sales_order so ON so.id=sol.order_id
+        LEFT JOIN machine_pairing pairing ON pairing.body_assignment_id=ma.id AND pairing.unpaired_at IS NULL
+        WHERE ma.id=? AND ma.unassigned_at IS NULL AND so.is_active=1
+          AND mm.pairing_role='body' AND pairing.id IS NULL
+        """,
+        (body_assignment_id,),
+    ).fetchone()
+    if not body:
+        raise ValueError("找不到等待尾座配對的本體")
+    if body["center_height_microns"] is None:
+        raise ValueError("本體尚未輸入中心高度")
+    candidates = db.execute(
+        """
+        SELECT tail.id AS tailstock_machine_id, tail.product_serial, tail.model_name_snapshot,
+               tail.center_height_microns, sol.id AS tailstock_order_line_id,
+               ABS(tail.center_height_microns-?) AS difference_microns
+        FROM production_machine tail
+        JOIN model_master tm ON tm.id=tail.model_id
+        JOIN sales_order_line sol ON sol.order_id=? AND sol.model_id=tail.model_id
+        LEFT JOIN machine_assignment active_assignment
+          ON active_assignment.machine_id=tail.id AND active_assignment.unassigned_at IS NULL
+        LEFT JOIN machine_pairing active_pairing
+          ON active_pairing.tailstock_machine_id=tail.id AND active_pairing.unpaired_at IS NULL
+        WHERE tm.pairing_role='tailstock' AND tm.pairing_group=?
+          AND tail.painted_at IS NOT NULL AND tail.center_height_microns IS NOT NULL
+          AND active_assignment.id IS NULL AND active_pairing.id IS NULL
+          AND (SELECT COUNT(*) FROM machine_assignment used
+               WHERE used.order_line_id=sol.id AND used.unassigned_at IS NULL) < sol.required_qty
+          AND ABS(tail.center_height_microns-?) <= 10
+        ORDER BY difference_microns, tail.painted_at, tail.product_serial
+        """,
+        (body["center_height_microns"], body["order_id"], body["pairing_group"], body["center_height_microns"]),
+    ).fetchall()
+    return body, candidates
+
+
+def list_pending_tailstock_pairings():
+    return get_db().execute(
+        """
+        SELECT ma.id AS body_assignment_id, pm.product_serial, pm.model_name_snapshot,
+               pm.center_height_microns, so.order_no, mm.pairing_group
+        FROM machine_assignment ma
+        JOIN production_machine pm ON pm.id=ma.machine_id
+        JOIN model_master mm ON mm.id=pm.model_id
+        JOIN sales_order_line sol ON sol.id=ma.order_line_id
+        JOIN sales_order so ON so.id=sol.order_id
+        LEFT JOIN machine_pairing pairing ON pairing.body_assignment_id=ma.id AND pairing.unpaired_at IS NULL
+        WHERE ma.unassigned_at IS NULL AND so.is_active=1 AND mm.pairing_role='body'
+          AND pairing.id IS NULL
+        ORDER BY pm.center_height_microns IS NULL DESC, so.order_no, pm.product_serial
+        """
+    ).fetchall()
+
+
+def pair_tailstock(body_assignment_id, tailstock_machine_id, operator_name):
+    db = get_db()
+    body, candidates = get_tailstock_candidates(body_assignment_id)
+    candidate = next((item for item in candidates if item["tailstock_machine_id"] == int(tailstock_machine_id)), None)
+    if not candidate:
+        raise ValueError("此尾座目前不可配，請重新整理候選清單")
+    now = utc_now()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        cursor = db.execute(
+            "INSERT INTO machine_assignment(machine_id,order_line_id,assigned_at,assigned_by) VALUES(?,?,?,?)",
+            (candidate["tailstock_machine_id"], candidate["tailstock_order_line_id"], now, operator_name or "admin"),
+        )
+        tailstock_assignment_id = cursor.lastrowid
+        difference = body["center_height_microns"] - candidate["center_height_microns"]
+        cursor = db.execute(
+            """
+            INSERT INTO machine_pairing(
+                body_machine_id,tailstock_machine_id,body_assignment_id,tailstock_assignment_id,
+                body_center_height_microns,tailstock_center_height_microns,height_difference_microns,
+                paired_at,paired_by
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            (body["id"], candidate["tailstock_machine_id"], body_assignment_id, tailstock_assignment_id,
+             body["center_height_microns"], candidate["center_height_microns"], difference,
+             now, operator_name or "admin"),
+        )
+        add_audit("pair_tailstock", "machine_pairing", str(cursor.lastrowid), {"body_machine_id": body["id"], "tailstock_machine_id": candidate["tailstock_machine_id"], "difference_microns": difference}, operator_name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def unpair_tailstock(pairing_id, operator_name, reason=""):
+    db = get_db()
+    pairing = db.execute("SELECT * FROM machine_pairing WHERE id=? AND unpaired_at IS NULL", (pairing_id,)).fetchone()
+    if not pairing:
+        raise ValueError("找不到有效的本體尾座配對")
+    now = utc_now()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE machine_pairing SET unpaired_at=?,unpaired_reason=? WHERE id=?", (now, (reason or "").strip() or None, pairing_id))
+        db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=? AND unassigned_at IS NULL", (now, "解除本體尾座配對", pairing["tailstock_assignment_id"]))
+        add_audit("unpair_tailstock", "machine_pairing", str(pairing_id), {"reason": (reason or "").strip() or None}, operator_name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
 def create_sales_order(order_no, notes, operator_name, lines=None, customer_name="", expected_ship_date=""):
     order_no = validate_text(order_no, "單號")
     customer_name = validate_text(customer_name, "客戶名稱", required=False) or None
@@ -749,6 +945,13 @@ def cancel_sales_order(order_id, operator_name):
         (order_id,),
     ).fetchall()
     try:
+        assignment_ids = [assignment["id"] for assignment in assignments]
+        if assignment_ids:
+            placeholders = ",".join("?" for _ in assignment_ids)
+            db.execute(
+                f"UPDATE machine_pairing SET unpaired_at=?,unpaired_reason=? WHERE unpaired_at IS NULL AND (body_assignment_id IN ({placeholders}) OR tailstock_assignment_id IN ({placeholders}))",
+                (now, "訂單取消", *assignment_ids, *assignment_ids),
+            )
         for assignment in assignments:
             db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=?", (now, "訂單取消", assignment["id"]))
             add_audit("unassign", "production_machine", str(assignment["machine_id"]), {"assignment_id": assignment["id"], "reason": "訂單取消"}, operator_name)
@@ -819,6 +1022,9 @@ def assign_machine(machine_id, order_line_id, operator_name):
         raise ValueError("找不到可配單的機台或有效訂單明細")
     if machine["model_id"] != line["model_id"]:
         raise ValueError("製號機型與訂單需求機型不一致")
+    role = db.execute("SELECT pairing_role FROM model_master WHERE id=?", (machine["model_id"],)).fetchone()[0]
+    if role == "tailstock":
+        raise ValueError("尾座必須從「尾座配對」依本體中心高度完成配單")
     if not machine["painted_at"]:
         raise ValueError("\u8acb\u5148\u767b\u8a18\u5674\u6f06\u5b8c\u6210\u5165\u5eab\uff0c\u624d\u53ef\u914d\u55ae")
     if db.execute("SELECT 1 FROM machine_assignment WHERE machine_id=? AND unassigned_at IS NULL", (machine_id,)).fetchone():
@@ -877,6 +1083,9 @@ def assign_machines(machine_ids, order_line_id, operator_name):
     for machine in machines:
         if machine["model_id"] != line["model_id"]:
             raise ValueError("選取的機台與訂單需求機型不一致")
+        role = db.execute("SELECT pairing_role FROM model_master WHERE id=?", (machine["model_id"],)).fetchone()[0]
+        if role == "tailstock":
+            raise ValueError("尾座必須從「尾座配對」依本體中心高度完成配單")
         if not machine["painted_at"]:
             raise ValueError("選取的機台尚未登記噴漆完成入庫")
         if machine["assignment_id"]:
@@ -909,9 +1118,31 @@ def unassign_machine(assignment_id, operator_name, reason=""):
     if not assignment:
         raise ValueError("找不到有效配單")
     now = utc_now()
-    db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=?", (now, (reason or "").strip() or None, assignment_id))
-    add_audit("unassign", "production_machine", str(assignment["machine_id"]), {"assignment_id": assignment_id, "reason": (reason or "").strip() or None}, operator_name)
-    db.commit()
+    try:
+        _release_pairing_for_assignment(db, assignment_id, now, reason or "解除配單", operator_name)
+        db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=?", (now, (reason or "").strip() or None, assignment_id))
+        add_audit("unassign", "production_machine", str(assignment["machine_id"]), {"assignment_id": assignment_id, "reason": (reason or "").strip() or None}, operator_name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _release_pairing_for_assignment(db, assignment_id, now, reason, operator_name):
+    """Close a pairing whenever either assignment is changed outside its page."""
+    pairing = db.execute(
+        "SELECT * FROM machine_pairing WHERE unpaired_at IS NULL AND (body_assignment_id=? OR tailstock_assignment_id=?)",
+        (assignment_id, assignment_id),
+    ).fetchone()
+    if not pairing:
+        return
+    db.execute("UPDATE machine_pairing SET unpaired_at=?,unpaired_reason=? WHERE id=?", (now, reason, pairing["id"]))
+    if pairing["body_assignment_id"] == assignment_id:
+        db.execute(
+            "UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=? AND unassigned_at IS NULL",
+            (now, "本體解除配單，尾座自動退回", pairing["tailstock_assignment_id"]),
+        )
+    add_audit("unpair_tailstock", "machine_pairing", str(pairing["id"]), {"reason": reason}, operator_name)
 
 
 def mark_machine_painted(machine_id, painted_at, operator_name):
@@ -976,10 +1207,15 @@ def reassign_machine(assignment_id, new_order_line_id, operator_name, reason="�
         raise ValueError("\u6b64\u9700\u6c42\u55ae\u660e\u7d30\u5df2\u5b8c\u6210\u914d\u55ae\uff0c\u4e0d\u53ef\u8d85\u984d\u914d\u7f6e")
     # Finish the prior assignment and create the new one in one transaction.
     now = utc_now()
-    db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=?", (now, (reason or "改配").strip(), assignment_id))
-    cursor = db.execute("INSERT INTO machine_assignment(machine_id,order_line_id,assigned_at,assigned_by) VALUES(?,?,?,?)", (machine_id, new_order_line_id, now, operator_name or "admin"))
-    add_audit("reassign", "production_machine", str(machine_id), {"old_assignment_id": assignment_id, "new_assignment_id": cursor.lastrowid, "new_order_line_id": new_order_line_id, "order_no": line["order_no"]}, operator_name)
-    db.commit()
+    try:
+        _release_pairing_for_assignment(db, assignment_id, now, reason or "改配", operator_name)
+        db.execute("UPDATE machine_assignment SET unassigned_at=?,unassigned_reason=? WHERE id=?", (now, (reason or "改配").strip(), assignment_id))
+        cursor = db.execute("INSERT INTO machine_assignment(machine_id,order_line_id,assigned_at,assigned_by) VALUES(?,?,?,?)", (machine_id, new_order_line_id, now, operator_name or "admin"))
+        add_audit("reassign", "production_machine", str(machine_id), {"old_assignment_id": assignment_id, "new_assignment_id": cursor.lastrowid, "new_order_line_id": new_order_line_id, "order_no": line["order_no"]}, operator_name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def create_batch(model_id, manufacturing_year, starting_number, product_count, operator_name, assembly_stage=None):

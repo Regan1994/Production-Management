@@ -8,7 +8,7 @@
   {% block head %}{% endblock %}
 </head>
 <body>
-  {% set assignment_endpoints = ['main.assignment_home', 'main.production_management', 'main.completed_assignments', 'main.orders', 'main.order_new', 'main.order_line_create', 'main.order_edit', 'main.order_update', 'main.order_line_update', 'main.order_line_delete', 'main.order_cancel', 'main.order_delete', 'main.order_assignment', 'main.order_line_assign', 'main.machine_assign', 'main.machine_unassign', 'main.machine_reassign', 'main.machine_paint_complete', 'main.machine_paint_complete_by_serial'] %}
+  {% set assignment_endpoints = ['main.assignment_home', 'main.production_management', 'main.completed_assignments', 'main.orders', 'main.order_new', 'main.order_line_create', 'main.order_edit', 'main.order_update', 'main.order_line_update', 'main.order_line_delete', 'main.order_cancel', 'main.order_delete', 'main.order_assignment', 'main.order_line_assign', 'main.machine_assign', 'main.machine_unassign', 'main.machine_reassign', 'main.machine_paint_complete', 'main.machine_paint_complete_by_serial', 'main.center_height', 'main.tailstock_pairing', 'main.tailstock_pairing_create', 'main.tailstock_pairing_cancel'] %}
   <header class="topbar">
     {% if request.endpoint in assignment_endpoints %}<a class="brand" href="{{ url_for('main.assignment_home') }}">TJR組立配單系統</a>
     {% elif request.endpoint == 'main.index' %}<a class="brand" href="{{ url_for('main.index') }}">TJR組立配單系統</a>

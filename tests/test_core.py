@@ -5,7 +5,7 @@ import pytest
 
 from app import create_app as build_app
 from app.db import get_db
-from app.services import add_sales_order_line, assign_machine, backup_database, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, ensure_barcodes, format_datetime, format_duration, get_job, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, parse_payload, production_inventory, query_report, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, verify_sqlite_backup
+from app.services import add_sales_order_line, assign_machine, backup_database, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, ensure_barcodes, format_datetime, format_duration, get_job, get_tailstock_candidates, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, verify_sqlite_backup
 
 
 def setup_data(app):
@@ -866,7 +866,35 @@ def test_v3_migration_preserves_legacy_job_and_foreign_keys(tmp_path):
         assert get_db().execute("PRAGMA foreign_key_check").fetchall() == []
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_id") == 0
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_no_snapshot") == 0
-        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
+        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 13
+
+
+def test_center_height_tailstock_pairing_assigns_only_compatible_tailstock(app):
+    with app.app_context():
+        body_model = create_model("PAIR-BODY", "PAIRBODY", serial_prefix="PB", pairing_role="body", pairing_group="PAIR-1")
+        tail_model = create_model("PAIR-TAIL", "PAIRTAIL", serial_prefix="PT", pairing_role="tailstock", pairing_group="PAIR-1")
+        machine_ids = []
+        for model_id in (body_model, tail_model):
+            batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+            ensure_barcodes(batch_id)
+            payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
+            scan(payloads["START"])
+            scan(payloads["FINISH"])
+            machine = production_inventory(model_id)[1][0]
+            mark_machine_painted(machine["id"], "2026-11-26", "admin")
+            machine_ids.append(machine["id"])
+        order_id = create_sales_order("SO-PAIR", "", "admin", [(body_model, 1), (tail_model, 1)])
+        lines = {row["model_id"]: row["id"] for row in get_db().execute("SELECT id,model_id FROM sales_order_line WHERE order_id=?", (order_id,)).fetchall()}
+        body_assignment_id = assign_machine(machine_ids[0], lines[body_model], "admin")
+        record_center_height_by_serial(get_db().execute("SELECT product_serial FROM production_machine WHERE id=?", (machine_ids[0],)).fetchone()[0], "190.002", "三次元")
+        record_center_height_by_serial(get_db().execute("SELECT product_serial FROM production_machine WHERE id=?", (machine_ids[1],)).fetchone()[0], "190.012", "三次元")
+        body, candidates = get_tailstock_candidates(body_assignment_id)
+        assert body["center_height_microns"] == 190002
+        assert len(candidates) == 1 and candidates[0]["difference_microns"] == 10
+        pair_tailstock(body_assignment_id, candidates[0]["tailstock_machine_id"], "admin")
+        pairing = get_db().execute("SELECT * FROM machine_pairing").fetchone()
+        assert pairing["height_difference_microns"] == -10
+        assert get_db().execute("SELECT COUNT(*) FROM machine_assignment WHERE unassigned_at IS NULL").fetchone()[0] == 2
 
 
 def test_payload_round_trip_and_idempotent_scan(app):
@@ -961,13 +989,15 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'href="/">回到首頁</a>' in assembly_page
 
 
-def test_assignment_home_has_three_work_entries(client):
+def test_assignment_home_has_work_entries(client):
     page = client.get("/assignment")
     assert page.status_code == 200
     body = page.get_data(as_text=True)
     assert 'href="/orders/new"' in body
     assert 'href="/orders"' in body
     assert 'href="/production-management"' in body
+    assert 'href="/center-height"' in body
+    assert 'href="/tailstock-pairing"' in body
     assert 'href="/completed-assignments"' not in body
 
 def test_report_status_group_filters_created_and_finished(client, app):
