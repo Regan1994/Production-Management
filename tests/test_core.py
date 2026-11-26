@@ -979,6 +979,7 @@ def test_root_is_system_switch(client):
     assert page.status_code == 200
     assert 'href="/assembly"' in page.get_data(as_text=True)
     assert 'href="/assignment"' in page.get_data(as_text=True)
+    assert 'href="/center-height"' in page.get_data(as_text=True)
 
 
 def test_brand_returns_to_the_current_system_home(client):
@@ -996,7 +997,6 @@ def test_assignment_home_has_work_entries(client):
     assert 'href="/orders/new"' in body
     assert 'href="/orders"' in body
     assert 'href="/production-management"' in body
-    assert 'href="/center-height"' in body
     assert 'href="/tailstock-pairing"' in body
     assert 'href="/completed-assignments"' not in body
 
