@@ -729,6 +729,20 @@ def get_tailstock_candidates(body_assignment_id):
         raise ValueError("找不到等待尾座配對的本體")
     if body["center_height_microns"] is None:
         raise ValueError("本體尚未輸入中心高度")
+    tailstock_line = db.execute(
+        """
+        SELECT sol.id
+        FROM sales_order_line sol
+        JOIN model_master tm ON tm.id=sol.model_id
+        WHERE sol.order_id=? AND tm.pairing_role='tailstock' AND tm.pairing_group=?
+          AND (SELECT COUNT(*) FROM machine_assignment used
+               WHERE used.order_line_id=sol.id AND used.unassigned_at IS NULL) < sol.required_qty
+        LIMIT 1
+        """,
+        (body["order_id"], body["pairing_group"]),
+    ).fetchone()
+    if not tailstock_line:
+        raise ValueError("此訂單沒有等待配對的相容尾座需求")
     candidates = db.execute(
         """
         SELECT tail.id AS tailstock_machine_id, tail.product_serial, tail.model_name_snapshot,
@@ -767,6 +781,16 @@ def list_pending_tailstock_pairings():
         LEFT JOIN machine_pairing pairing ON pairing.body_assignment_id=ma.id AND pairing.unpaired_at IS NULL
         WHERE ma.unassigned_at IS NULL AND so.is_active=1 AND mm.pairing_role='body'
           AND pairing.id IS NULL
+          AND EXISTS (
+              SELECT 1
+              FROM sales_order_line tail_line
+              JOIN model_master tail_model ON tail_model.id=tail_line.model_id
+              WHERE tail_line.order_id=sol.order_id
+                AND tail_model.pairing_role='tailstock'
+                AND tail_model.pairing_group=mm.pairing_group
+                AND (SELECT COUNT(*) FROM machine_assignment used
+                     WHERE used.order_line_id=tail_line.id AND used.unassigned_at IS NULL) < tail_line.required_qty
+          )
         ORDER BY pm.center_height_microns IS NULL DESC, so.order_no, pm.product_serial
         """
     ).fetchall()
