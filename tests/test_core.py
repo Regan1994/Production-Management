@@ -232,6 +232,26 @@ def test_paint_completion_route_registers_machine_by_serial(client, app):
         assert production_inventory()[1][0]["painted_at"] == "2026-11-19"
 
 
+def test_inventory_machine_note_is_saved_and_shown_when_assigning(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        ensure_barcodes(batch_id)
+        payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
+        scan(payloads["START"])
+        scan(payloads["FINISH"])
+        machine_id = production_inventory()[1][0]["id"]
+        mark_machine_painted(machine_id, "2026-11-19", "admin")
+        order_id = create_sales_order("SO-NOTE", "", "admin", [(model_id, 1)])
+    response = client.post(f"/production-management/machines/{machine_id}/note", data={"note": "高度精度待確認", "model_id": model_id}, follow_redirects=True)
+    assert response.status_code == 200
+    assert "機台備註已儲存" in response.get_data(as_text=True)
+    with app.app_context():
+        assert production_inventory(model_id)[1][0]["note"] == "高度精度待確認"
+    assignment_page = client.get(f"/orders/{order_id}/assignment").get_data(as_text=True)
+    assert "備註：高度精度待確認" in assignment_page
+
+
 def test_order_assignment_page_can_assign_multiple_inventory_machines(client, app):
     with app.app_context():
         model_id = create_model("HR-255", "HR255", serial_prefix="E")
@@ -846,7 +866,7 @@ def test_v3_migration_preserves_legacy_job_and_foreign_keys(tmp_path):
         assert get_db().execute("PRAGMA foreign_key_check").fetchall() == []
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_id") == 0
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_no_snapshot") == 0
-        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 11
+        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
 
 
 def test_payload_round_trip_and_idempotent_scan(app):

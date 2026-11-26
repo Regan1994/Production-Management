@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS production_machine (
     model_code_snapshot TEXT NOT NULL,
     completed_at TEXT NOT NULL,
     painted_at TEXT,
+    note TEXT,
     source_job_run_id TEXT REFERENCES job_run(job_run_id),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -244,6 +245,8 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (10, utc_now()))
     migrate_sales_order_details(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (11, utc_now()))
+    migrate_production_machine_notes(db)
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (12, utc_now()))
     if needs_batch_mode_migration:
         db.execute("UPDATE app_settings SET value='batch', updated_at=? WHERE key='batch_scan_mode'", (utc_now(),))
     db.execute(
@@ -311,6 +314,13 @@ def migrate_paint_completion(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(production_machine)")}
     if "painted_at" not in columns:
         db.execute("ALTER TABLE production_machine ADD COLUMN painted_at TEXT")
+
+
+def migrate_production_machine_notes(db):
+    """Add an optional on-site reminder for a physical production machine."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(production_machine)")}
+    if "note" not in columns:
+        db.execute("ALTER TABLE production_machine ADD COLUMN note TEXT")
 
 
 def migrate_sales_order_details(db):

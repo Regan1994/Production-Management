@@ -3,21 +3,23 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 Write-Host "Running tests..."
-python -m pytest -q --basetemp .pytest-tmp
+$testTemp = Join-Path ([System.IO.Path]::GetTempPath()) "TJRAssemblyAssignment-pytest"
+python -m pytest -q --basetemp $testTemp
+if ($LASTEXITCODE -ne 0) { throw "Tests failed; packaging stopped." }
 
-Write-Host "Building INTJR onedir package..."
+Write-Host "Building TJR Assembly Assignment onedir package..."
 python -m PyInstaller `
     --noconfirm `
     --clean `
     --onedir `
-    --name INTJR `
+    --name TJRAssemblyAssignment `
     --contents-directory . `
     --add-data "templates;templates" `
     --add-data "static;static" `
     app.py
 
-New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "dist\INTJR\instance\backups") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "dist\TJRAssemblyAssignment\instance\backups") | Out-Null
 
 Write-Host ""
-Write-Host "Build complete: $PSScriptRoot\dist\INTJR"
-Write-Host "Run: .\dist\INTJR\INTJR.exe"
+Write-Host "Build complete: $PSScriptRoot\dist\TJRAssemblyAssignment"
+Write-Host "Run: .\dist\TJRAssemblyAssignment\TJRAssemblyAssignment.exe"

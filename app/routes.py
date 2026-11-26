@@ -10,7 +10,7 @@ from flask import Blueprint, current_app, flash, jsonify, redirect, render_templ
 
 from .barcode import code128_svg
 from .db import get_db
-from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, access_password_enabled, add_sales_order_line, assign_machine, assign_machines, backup_database, cancel_sales_order, change_access_password, clear_debug_data, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, debug_clear_counts, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_job, get_sales_order, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_models, list_order_assignments, list_order_lines, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, parse_payload, production_inventory, query_report, reassign_machine, restore_database, scan, set_access_password_enabled, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, update_model, update_sales_order, update_sales_order_line, verify_access_password
+from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, access_password_enabled, add_sales_order_line, assign_machine, assign_machines, backup_database, cancel_sales_order, change_access_password, clear_debug_data, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, debug_clear_counts, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_job, get_sales_order, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_models, list_order_assignments, list_order_lines, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, parse_payload, production_inventory, query_report, reassign_machine, restore_database, scan, set_access_password_enabled, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, update_model, update_production_machine_note, update_sales_order, update_sales_order_line, verify_access_password
 
 bp = Blueprint("main", __name__)
 
@@ -41,6 +41,7 @@ PROTECTED_ENDPOINTS = {
     "main.machine_reassign",
     "main.machine_paint_complete",
     "main.machine_paint_complete_by_serial",
+    "main.production_machine_note",
     "main.quantity_update",
     "main.settings",
     "main.change_password",
@@ -512,6 +513,16 @@ def machine_paint_complete_by_serial():
             request.form.get("operator_name", "admin"),
         )
         flash(f"{machine['product_serial']}（{machine['model_name_snapshot']}）已登記噴漆完成並入庫", "success")
+    except ValueError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("main.production_management", model_id=request.form.get("model_id") or None))
+
+
+@bp.post("/production-management/machines/<int:machine_id>/note")
+def production_machine_note(machine_id):
+    try:
+        update_production_machine_note(machine_id, request.form.get("note"), request.form.get("operator_name", "admin"))
+        flash("機台備註已儲存", "success")
     except ValueError as exc:
         flash(str(exc), "error")
     return redirect(url_for("main.production_management", model_id=request.form.get("model_id") or None))

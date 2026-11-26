@@ -944,6 +944,18 @@ def mark_machine_painted_by_serial(product_serial, painted_at, operator_name):
     return machine
 
 
+def update_production_machine_note(machine_id, note, operator_name):
+    """Store an optional reminder without changing a machine's stock eligibility."""
+    note = validate_text(note, "機台備註", required=False) or None
+    db = get_db()
+    machine = db.execute("SELECT id FROM production_machine WHERE id=?", (machine_id,)).fetchone()
+    if not machine:
+        raise ValueError("找不到機台")
+    db.execute("UPDATE production_machine SET note=?,updated_at=? WHERE id=?", (note, utc_now(), machine_id))
+    add_audit("update_note", "production_machine", str(machine_id), {"note": note}, operator_name)
+    db.commit()
+
+
 def reassign_machine(assignment_id, new_order_line_id, operator_name, reason="改配"):
     db = get_db()
     assignment = db.execute("SELECT * FROM machine_assignment WHERE id=? AND unassigned_at IS NULL", (assignment_id,)).fetchone()

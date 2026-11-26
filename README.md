@@ -1,6 +1,6 @@
-# INTJR 條碼報工系統 V1.0
+# TJR組立配單系統
 
-Windows 本機離線使用的 Flask + SQLite 條碼報工系統。預設只綁定 `127.0.0.1`，不需要網路服務。
+組裝、入庫與訂單配單使用的 Flask + SQLite 系統。伺服器預設監聽可信任的區域網路 `0.0.0.0:5001`；主機本機可使用 `http://127.0.0.1:5001/`，同網路電腦可使用 `http://192.168.0.187:5001/`。
 
 ## 啟動
 
@@ -11,7 +11,17 @@ py -m pip install -r requirements.txt
 py app.py
 ```
 
-瀏覽器開啟 `http://127.0.0.1:5000/`。資料庫位於 `instance/intjr.db`，備份位於 `instance/backups/`。可用 `INTJR_DATA_DIR` 指定資料目錄。
+主機本機瀏覽器開啟 `http://127.0.0.1:5001/`；現場其他電腦開啟 `http://192.168.0.187:5001/`。資料庫位於 `instance/intjr.db`，備份位於 `instance/backups/`。
+
+可用下列環境變數調整部署設定：
+
+- `ASSEMBLY_ASSIGNMENT_DATA_DIR`：資料庫與備份資料夾。
+- `ASSEMBLY_ASSIGNMENT_HOST`：監聽位置；預設 `0.0.0.0`。
+- `ASSEMBLY_ASSIGNMENT_BROWSER_HOST`：主機自動開啟瀏覽器的位置；預設 `127.0.0.1`。
+- `ASSEMBLY_ASSIGNMENT_PORT`：連接埠；預設 `5001`。
+- `ASSEMBLY_ASSIGNMENT_SECRET_KEY`：正式環境應設定的隨機密鑰。
+
+伺服器部署時，資料庫應放在伺服器本機磁碟，不要放在共享網路磁碟或同步資料夾。Windows 防火牆只需對可信任的私人網路開放 TCP `5001`。
 
 ## 測試
 
