@@ -45,4 +45,22 @@
 {% else %}
 <section class="panel"><p class="empty">此需求單尚未輸入機型需求。</p></section>
 {% endfor %}
+{% for recommendation in tailstock_recommendations %}
+{% set body = recommendation.body %}
+<section class="panel order-assignment-line tailstock-recommendation">
+  <div class="order-assignment-heading"><div><p class="eyebrow">尾座推薦</p><h2>本體 {{ body.product_serial }}（{{ body.model_name_snapshot }}）</h2></div></div>
+  {% if recommendation.waiting_for_measurement %}
+  <p class="empty">本體尚未輸入中心高；完成三次元量測後，系統會在此推薦尾座。</p>
+  {% elif recommendation.candidates %}
+  {% set suggested = recommendation.candidates[0] %}
+  <p>本體中心高：<strong>{{ '%.3f'|format(body.center_height_microns / 1000) }}</strong>・建議尾座：<strong>{{ suggested.product_serial }}</strong>（{{ suggested.model_name_snapshot }}）・尾座中心高：<strong>{{ '%.3f'|format(suggested.center_height_microns / 1000) }}</strong>・差值（本體－尾座）：<strong>{{ '%+.3f'|format((body.center_height_microns - suggested.center_height_microns) / 1000) }}</strong></p>
+  <form method="post" action="{{ url_for('main.order_tailstock_pair', order_id=order.id) }}" class="inline"><input type="hidden" name="body_assignment_id" value="{{ body.body_assignment_id }}"><input type="hidden" name="tailstock_machine_id" value="{{ suggested.tailstock_machine_id }}"><input type="hidden" name="operator_name" value="admin"><button class="button primary">確認配單</button></form>
+  {% if recommendation.candidates|length > 1 %}
+  <details><summary>查看其他合格尾座（{{ recommendation.candidates|length - 1 }} 台）</summary><div class="table-wrap"><table><thead><tr><th>尾座製號</th><th>機型</th><th>中心高</th><th>差值</th><th></th></tr></thead><tbody>{% for candidate in recommendation.candidates[1:] %}<tr><td>{{ candidate.product_serial }}</td><td>{{ candidate.model_name_snapshot }}</td><td>{{ '%.3f'|format(candidate.center_height_microns / 1000) }}</td><td>{{ '%+.3f'|format((body.center_height_microns - candidate.center_height_microns) / 1000) }}</td><td><form method="post" action="{{ url_for('main.order_tailstock_pair', order_id=order.id) }}" class="inline"><input type="hidden" name="body_assignment_id" value="{{ body.body_assignment_id }}"><input type="hidden" name="tailstock_machine_id" value="{{ candidate.tailstock_machine_id }}"><input type="hidden" name="operator_name" value="admin"><button class="button small">確認配單</button></form></td></tr>{% endfor %}</tbody></table></div></details>
+  {% endif %}
+  {% else %}
+  <p class="empty">目前無直接可配尾座。</p>
+  {% endif %}
+</section>
+{% endfor %}
 {% endblock %}

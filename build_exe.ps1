@@ -18,7 +18,7 @@ python -m PyInstaller `
     --add-data "static;static" `
     app.py
 
-New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "dist\TJRAssemblyAssignment\instance\backups") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "dist\TJRAssemblyAssignment\instance.assembly\backups") | Out-Null
 
 Write-Host ""
 Write-Host "Build complete: $PSScriptRoot\dist\TJRAssemblyAssignment"

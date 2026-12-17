@@ -7,7 +7,12 @@
     <p>批次號：<code>{{ batch.batch_no }}</code>　{% if batch.assembly_stage %}組裝階段：{{ batch.assembly_stage }}　{% endif %}組裝人員：{{ batch.operator_name }}　建立時間：{{ format_datetime(batch.created_at) }}</p>
   </div>
   <button class="button primary" onclick="window.print()">列印</button>
+  <form method="post" action="{{ url_for('main.batch_complete_for_test', batch_id=batch.batch_id) }}" class="inline" onsubmit="return confirm('此功能僅供測試，會以「測試略過條碼」紀錄完成組立。確定繼續？')"><input type="hidden" name="confirmation" value="測試完成"><button class="button danger" type="submit">測試：略過條碼並完成組立</button></form>
 </div>
+
+{% if batch.selection_mode == 'serial_list' %}
+<section class="panel serial-preview-list"><h2>本批製號（{{ jobs|length }} 台）</h2><p>{% for job in jobs %}{{ job.product_serial }}{% if not loop.last %}、{% endif %}{% endfor %}</p></section>
+{% endif %}
 
 <section class="print-sheet">
   {% set batch_records = records|selectattr('barcode_scope', 'equalto', 'batch')|list %}
@@ -20,7 +25,7 @@
         <span class="thermal-count">{{ jobs|length }}台</span>
       </div>
       <div class="thermal-details">
-        <span class="thermal-serials">{% if batch.selection_mode == 'serial_range' %}{{ jobs[0].product_serial }}{% if jobs|length > 1 %}~{{ jobs[-1].product_serial }}{% endif %}{% else %}{% for job in jobs %}{{ job.product_serial or job.machine_no_snapshot }}{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}</span>
+        <span class="thermal-serials">{% if batch.selection_mode == 'serial_range' %}{{ jobs[0].product_serial }}{% if jobs|length > 1 %}~{{ jobs[-1].product_serial }}{% endif %}{% elif batch.selection_mode == 'serial_list' and jobs|length > 6 %}{{ jobs[0].product_serial }}、{{ jobs[1].product_serial }}、{{ jobs[2].product_serial }} 等 {{ jobs|length }} 台{% else %}{% for job in jobs %}{{ job.product_serial or job.machine_no_snapshot }}{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}</span>
         <span class="thermal-worker">{{ batch.operator_name }}</span>
       </div>
     </div>

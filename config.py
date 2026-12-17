@@ -5,10 +5,12 @@ import sys
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
+    DEFAULT_INSTANCE_DIR = BASE_DIR / "instance.assembly"
 else:
     BASE_DIR = Path(__file__).resolve().parent
+    DEFAULT_INSTANCE_DIR = BASE_DIR / "instance"
 
-INSTANCE_DIR = Path(os.environ.get("ASSEMBLY_ASSIGNMENT_DATA_DIR") or os.environ.get("INTJR_DATA_DIR") or BASE_DIR / "instance")
+INSTANCE_DIR = Path(os.environ.get("ASSEMBLY_ASSIGNMENT_DATA_DIR") or os.environ.get("INTJR_DATA_DIR") or DEFAULT_INSTANCE_DIR)
 DATABASE_PATH = INSTANCE_DIR / "intjr.db"
 BACKUP_DIR = INSTANCE_DIR / "backups"
 

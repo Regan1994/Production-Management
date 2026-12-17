@@ -27,6 +27,9 @@ ASSEMBLY_STAGE_CODES = {"旋": "R", "傾": "T", "尾": "B", "組": "A"}
 ASSEMBLY_STAGE_BY_CODE = {code: stage for stage, code in ASSEMBLY_STAGE_CODES.items()}
 ASSEMBLY_STAGE_LABELS = {"旋": "旋轉軸", "傾": "傾斜軸", "尾": "尾座", "組": "組合"}
 PAIRING_ROLES = ("none", "body", "tailstock")
+TAILSTOCK_MODEL_PREFIXES = ("ATTJ-", "HTTJ-", "RT-", "RTA-", "RTH-", "RTH255", "TTJ-")
+TTJ_MODEL_PREFIXES = ("ATTJ-", "HTTJ-", "TTJ-")
+R_TAILSTOCK_MODEL_PREFIXES = ("RT-", "RTA-", "RTH-", "RTH255")
 DEBUG_CLEAR_CHOICES = {
     "production": "報工批次與條碼",
     "scans": "掃描紀錄",
@@ -42,6 +45,14 @@ def infer_serial_prefix(model_name, model_code):
         if key in MODEL_SERIAL_PREFIXES:
             return MODEL_SERIAL_PREFIXES[key]
     return ""
+
+
+def normalize_serial_prefix(value):
+    """Only lowercase a trailing S in a two-letter prefix (SS -> Ss)."""
+    value = validate_code(value, "製號字首")
+    if len(value) == 2 and value.upper().endswith("S"):
+        return value[0].upper() + "s"
+    return value
 
 
 def is_five_axis_model(model):
@@ -232,6 +243,30 @@ def set_assembly_worker_active(worker_id, is_active, changed_by="admin"):
     db.commit()
 
 
+def update_assembly_worker(worker_id, name, changed_by="admin"):
+    name = validate_text(name, "組裝人員")
+    db = get_db()
+    worker = db.execute("SELECT name FROM assembly_worker WHERE id=?", (worker_id,)).fetchone()
+    if not worker:
+        raise ValueError("找不到組裝人員")
+    try:
+        db.execute("UPDATE assembly_worker SET name=?,updated_at=? WHERE id=?", (name, utc_now(), worker_id))
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("此組裝人員已存在") from exc
+    add_audit("update", "assembly_worker", str(worker_id), {"old_name": worker["name"], "new_name": name}, changed_by)
+    db.commit()
+
+
+def delete_assembly_worker(worker_id, changed_by="admin"):
+    db = get_db()
+    worker = db.execute("SELECT name FROM assembly_worker WHERE id=?", (worker_id,)).fetchone()
+    if not worker:
+        raise ValueError("找不到組裝人員")
+    db.execute("DELETE FROM assembly_worker WHERE id=?", (worker_id,))
+    add_audit("delete", "assembly_worker", str(worker_id), {"name": worker["name"]}, changed_by)
+    db.commit()
+
+
 def normalize_pairing_role(pairing_role):
     pairing_role = (pairing_role or "none").strip()
     if pairing_role not in PAIRING_ROLES:
@@ -240,10 +275,27 @@ def normalize_pairing_role(pairing_role):
 
 
 def normalize_pairing_group(pairing_role, pairing_group):
-    pairing_group = (pairing_group or "").strip() or None
-    if pairing_role != "none" and not pairing_group:
-        raise ValueError("本體或尾座機型必須設定配對群組")
-    return pairing_group
+    # Kept only so older forms and historical data remain readable.  New
+    # centre-height matching derives the role from the model name instead.
+    return (pairing_group or "").strip() or None
+
+
+def is_tailstock_model(model_name):
+    """Return whether a model is a tailstock under the confirmed workflow."""
+    return (model_name or "").strip().upper().startswith(TAILSTOCK_MODEL_PREFIXES)
+
+
+def assembly_model_group(model_name):
+    name = (model_name or "").strip().upper()
+    if name.startswith(TTJ_MODEL_PREFIXES):
+        return "ttj"
+    if name.startswith(R_TAILSTOCK_MODEL_PREFIXES):
+        return "r"
+    return "standard"
+
+
+def pairing_role_for_model(model_name):
+    return "tailstock" if is_tailstock_model(model_name) else "body"
 
 
 def create_model(model_name, model_code=None, description="", operator_name="system", serial_prefix=None, pairing_role="none", pairing_group=""):
@@ -251,7 +303,8 @@ def create_model(model_name, model_code=None, description="", operator_name="sys
     if get_db().execute("SELECT 1 FROM model_master WHERE model_name=? COLLATE NOCASE", (model_name,)).fetchone():
         raise ValueError("機型名稱已存在")
     model_code = validate_code(model_name, "機型名稱") if model_code is None else validate_code(model_code, "機型代碼")
-    serial_prefix = validate_code(serial_prefix, "製號字首") if serial_prefix else infer_serial_prefix(model_name, model_code)
+    serial_prefix = serial_prefix or infer_serial_prefix(model_name, model_code)
+    serial_prefix = normalize_serial_prefix(serial_prefix) if serial_prefix else ""
     pairing_role = normalize_pairing_role(pairing_role)
     pairing_group = normalize_pairing_group(pairing_role, pairing_group)
     db = get_db()
@@ -277,7 +330,8 @@ def update_model(model_id, model_name, model_code=None, description="", is_activ
     if db.execute("SELECT 1 FROM model_master WHERE model_name=? COLLATE NOCASE AND id<>?", (model_name, model_id)).fetchone():
         raise ValueError("機型名稱已存在")
     model_code = validate_code(current["model_code"] if model_code is None else model_code, "機型代碼")
-    serial_prefix = validate_code(serial_prefix, "製號字首") if serial_prefix else infer_serial_prefix(model_name, model_code)
+    serial_prefix = serial_prefix or infer_serial_prefix(model_name, model_code)
+    serial_prefix = normalize_serial_prefix(serial_prefix) if serial_prefix else ""
     pairing_role = normalize_pairing_role(pairing_role)
     pairing_group = normalize_pairing_group(pairing_role, pairing_group)
     try:
@@ -442,7 +496,9 @@ def list_recent_batches(limit=20):
         ).fetchall()
         serials = [job["product_serial"] or job["machine_no_snapshot"] for job in jobs if job["product_serial"] or job["machine_no_snapshot"]]
         model_names = [job["model_name_snapshot"] for job in jobs if job["model_name_snapshot"]]
-        if len(serials) > 1:
+        if batch["selection_mode"] == "serial_list":
+            serial_range = "、".join(serials)
+        elif len(serials) > 1:
             serial_range = f"{serials[0]}~{serials[-1]}"
         else:
             serial_range = serials[0] if serials else "-"
@@ -480,6 +536,18 @@ def delete_batch(batch_id, expected_batch_id, confirmation, backup_dir, operator
         "SELECT COUNT(*) FROM scan_event WHERE payload IN (SELECT payload FROM barcode_record WHERE batch_id=? OR job_run_id IN (SELECT job_run_id FROM job_run WHERE batch_id=?)) OR job_run_id IN (SELECT job_run_id FROM job_run WHERE batch_id=?)",
         (batch_id, batch_id, batch_id),
     ).fetchone()[0]
+    machine_ids = [row["id"] for row in db.execute(
+        "SELECT id FROM production_machine WHERE source_job_run_id IN (SELECT job_run_id FROM job_run WHERE batch_id=?)",
+        (batch_id,),
+    ).fetchall()]
+    assignment_count = pairing_count = 0
+    if machine_ids:
+        placeholders = ",".join("?" for _ in machine_ids)
+        assignment_count = db.execute(f"SELECT COUNT(*) FROM machine_assignment WHERE machine_id IN ({placeholders})", machine_ids).fetchone()[0]
+        pairing_count = db.execute(
+            f"SELECT COUNT(*) FROM machine_pairing WHERE body_machine_id IN ({placeholders}) OR tailstock_machine_id IN ({placeholders})",
+            [*machine_ids, *machine_ids],
+        ).fetchone()[0]
 
     # Create a verified snapshot before any DELETE statement.
     backup = backup_database(backup_dir)
@@ -490,6 +558,14 @@ def delete_batch(batch_id, expected_batch_id, confirmation, backup_dir, operator
             (batch_id, batch_id, batch_id),
         )
         db.execute("DELETE FROM barcode_record WHERE batch_id=? OR job_run_id IN (SELECT job_run_id FROM job_run WHERE batch_id=?)", (batch_id, batch_id))
+        if machine_ids:
+            placeholders = ",".join("?" for _ in machine_ids)
+            db.execute(
+                f"DELETE FROM machine_pairing WHERE body_machine_id IN ({placeholders}) OR tailstock_machine_id IN ({placeholders})",
+                [*machine_ids, *machine_ids],
+            )
+            db.execute(f"DELETE FROM machine_assignment WHERE machine_id IN ({placeholders})", machine_ids)
+            db.execute(f"DELETE FROM production_machine WHERE id IN ({placeholders})", machine_ids)
         db.execute("DELETE FROM job_run WHERE batch_id=?", (batch_id,))
         db.execute("DELETE FROM production_batch WHERE batch_id=?", (batch_id,))
         if db.execute("PRAGMA foreign_key_check").fetchall():
@@ -498,14 +574,14 @@ def delete_batch(batch_id, expected_batch_id, confirmation, backup_dir, operator
             "delete",
             "production_batch",
             batch_id,
-            {"job_count": len(job_ids), "barcode_count": barcode_count, "scan_count": scan_count, "backup": str(backup)},
+            {"job_count": len(job_ids), "barcode_count": barcode_count, "scan_count": scan_count, "production_machine_count": len(machine_ids), "assignment_count": assignment_count, "pairing_count": pairing_count, "backup": str(backup)},
             operator_name,
         )
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return backup, {"job_run": len(job_ids), "barcode_record": barcode_count, "scan_event": scan_count, "production_batch": 1}
+    return backup, {"job_run": len(job_ids), "barcode_record": barcode_count, "scan_event": scan_count, "production_machine": len(machine_ids), "machine_assignment": assignment_count, "machine_pairing": pairing_count, "production_batch": 1}
 
 
 def get_job(job_run_id):
@@ -515,6 +591,22 @@ def get_job(job_run_id):
 def sync_production_management():
     """Materialise finished physical machines for the production-management flow."""
     migrate_production_management(get_db())
+
+
+def confirm_prepainted_batch(batch_id, scanned_at, operator_name):
+    """TTJ bodies were painted before assembly; record that fact on FINISH."""
+    db = get_db()
+    confirmation_date = datetime.fromisoformat(scanned_at).astimezone(TAIPEI_TZ).date().isoformat()
+    machines = db.execute(
+        """SELECT pm.id,pm.product_serial FROM production_machine pm
+           JOIN job_run j ON j.job_run_id=pm.source_job_run_id
+           JOIN production_batch b ON b.batch_id=j.batch_id
+           WHERE b.batch_id=? AND b.selection_mode='serial_list' AND pm.painted_at IS NULL""",
+        (batch_id,),
+    ).fetchall()
+    for machine in machines:
+        db.execute("UPDATE production_machine SET painted_at=?,updated_at=? WHERE id=?", (confirmation_date, scanned_at, machine["id"]))
+        add_audit("confirm_prepainted", "production_machine", str(machine["id"]), {"product_serial": machine["product_serial"], "confirmed_on": confirmation_date, "batch_id": batch_id}, operator_name)
 
 
 def production_inventory(model_id=None):
@@ -549,7 +641,7 @@ def production_inventory(model_id=None):
     ).fetchall()
     machines = db.execute(
         f"""
-        SELECT pm.*, j.assembly_stage, active_assignment.id AS assignment_id,
+        SELECT pm.*, j.assembly_stage, j.operator_name AS assembly_worker, active_assignment.id AS assignment_id,
                so.order_no, sol.required_qty,
                (SELECT COUNT(*) FROM machine_assignment assigned
                 WHERE assigned.order_line_id=sol.id AND assigned.unassigned_at IS NULL) AS assigned_qty
@@ -660,19 +752,26 @@ def parse_center_height_microns(value):
 
 
 def list_center_height_machines(query=""):
-    """Painted bodies and tailstocks are the only machines measured in this flow."""
+    """List painted physical machines, with role derived from their model name."""
     sync_production_management()
     params = []
-    where = "pm.painted_at IS NOT NULL AND mm.pairing_role IN ('body','tailstock')"
+    where = "pm.painted_at IS NOT NULL"
     query = (query or "").strip()
     if query:
         where += " AND pm.product_serial LIKE ? COLLATE NOCASE"
         params.append(f"%{query}%")
     return get_db().execute(
         f"""
-        SELECT pm.*, mm.pairing_role, mm.pairing_group
+        SELECT pm.*, CASE
+            WHEN UPPER(pm.model_name_snapshot) LIKE 'ATTJ-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'HTTJ-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RT-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RTA-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RTH-%'
+              OR UPPER(pm.model_name_snapshot)='RTH255'
+              OR UPPER(pm.model_name_snapshot) LIKE 'TTJ-%'
+            THEN 'tailstock' ELSE 'body' END AS pairing_role
         FROM production_machine pm
-        JOIN model_master mm ON mm.id=pm.model_id
         WHERE {where}
         ORDER BY CASE WHEN pm.center_height_microns IS NULL THEN 0 ELSE 1 END,
                  pm.painted_at, pm.product_serial
@@ -681,14 +780,36 @@ def list_center_height_machines(query=""):
     ).fetchall()
 
 
+def get_center_height_machine_by_serial(product_serial):
+    """Look up one physical machine for the inspection screen without mutating it."""
+    product_serial = (product_serial or "").strip()
+    if not product_serial:
+        return None
+    return get_db().execute(
+        """
+        SELECT pm.*, CASE
+            WHEN UPPER(pm.model_name_snapshot) LIKE 'ATTJ-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'HTTJ-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RT-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RTA-%'
+              OR UPPER(pm.model_name_snapshot) LIKE 'RTH-%'
+              OR UPPER(pm.model_name_snapshot)='RTH255'
+              OR UPPER(pm.model_name_snapshot) LIKE 'TTJ-%'
+            THEN 'tailstock' ELSE 'body' END AS pairing_role
+        FROM production_machine pm
+        WHERE pm.product_serial=? COLLATE NOCASE AND pm.painted_at IS NOT NULL
+        """,
+        (product_serial,),
+    ).fetchone()
+
+
 def record_center_height_by_serial(product_serial, center_height, operator_name):
     product_serial = validate_text(product_serial, "機台製號")
     microns = parse_center_height_microns(center_height)
     db = get_db()
     machine = db.execute(
         """
-        SELECT pm.*, mm.pairing_role FROM production_machine pm
-        JOIN model_master mm ON mm.id=pm.model_id
+        SELECT pm.* FROM production_machine pm
         WHERE pm.product_serial=? COLLATE NOCASE
         """,
         (product_serial,),
@@ -697,8 +818,6 @@ def record_center_height_by_serial(product_serial, center_height, operator_name)
         raise ValueError("找不到機台製號")
     if not machine["painted_at"]:
         raise ValueError("請先登記噴漆完成後再輸入中心高度")
-    if machine["pairing_role"] not in {"body", "tailstock"}:
-        raise ValueError("此機型未設定為本體或尾座，請先至機型主檔設定配對角色")
     now = utc_now()
     db.execute(
         "UPDATE production_machine SET center_height_microns=?,center_height_measured_at=?,center_height_measured_by=?,updated_at=? WHERE id=?",
@@ -713,20 +832,21 @@ def get_tailstock_candidates(body_assignment_id):
     db = get_db()
     body = db.execute(
         """
-        SELECT ma.id AS body_assignment_id, pm.*, mm.pairing_group, so.id AS order_id, so.order_no
+        SELECT ma.id AS body_assignment_id, pm.*, so.id AS order_id, so.order_no
         FROM machine_assignment ma
         JOIN production_machine pm ON pm.id=ma.machine_id
-        JOIN model_master mm ON mm.id=pm.model_id
         JOIN sales_order_line sol ON sol.id=ma.order_line_id
         JOIN sales_order so ON so.id=sol.order_id
         LEFT JOIN machine_pairing pairing ON pairing.body_assignment_id=ma.id AND pairing.unpaired_at IS NULL
         WHERE ma.id=? AND ma.unassigned_at IS NULL AND so.is_active=1
-          AND mm.pairing_role='body' AND pairing.id IS NULL
+          AND pairing.id IS NULL
         """,
         (body_assignment_id,),
     ).fetchone()
     if not body:
         raise ValueError("找不到等待尾座配對的本體")
+    if is_tailstock_model(body["model_name_snapshot"]):
+        raise ValueError("尾座不能作為中心高配對的本體")
     if body["center_height_microns"] is None:
         raise ValueError("本體尚未輸入中心高度")
     tailstock_line = db.execute(
@@ -734,12 +854,19 @@ def get_tailstock_candidates(body_assignment_id):
         SELECT sol.id
         FROM sales_order_line sol
         JOIN model_master tm ON tm.id=sol.model_id
-        WHERE sol.order_id=? AND tm.pairing_role='tailstock' AND tm.pairing_group=?
+        WHERE sol.order_id=?
+          AND (UPPER(tm.model_name) LIKE 'ATTJ-%'
+               OR UPPER(tm.model_name) LIKE 'HTTJ-%'
+               OR UPPER(tm.model_name) LIKE 'RT-%'
+               OR UPPER(tm.model_name) LIKE 'RTA-%'
+               OR UPPER(tm.model_name) LIKE 'RTH-%'
+               OR UPPER(tm.model_name)='RTH255'
+               OR UPPER(tm.model_name) LIKE 'TTJ-%')
           AND (SELECT COUNT(*) FROM machine_assignment used
                WHERE used.order_line_id=sol.id AND used.unassigned_at IS NULL) < sol.required_qty
         LIMIT 1
         """,
-        (body["order_id"], body["pairing_group"]),
+        (body["order_id"],),
     ).fetchone()
     if not tailstock_line:
         raise ValueError("此訂單沒有等待配對的相容尾座需求")
@@ -749,50 +876,88 @@ def get_tailstock_candidates(body_assignment_id):
                tail.center_height_microns, sol.id AS tailstock_order_line_id,
                ABS(tail.center_height_microns-?) AS difference_microns
         FROM production_machine tail
-        JOIN model_master tm ON tm.id=tail.model_id
         JOIN sales_order_line sol ON sol.order_id=? AND sol.model_id=tail.model_id
         LEFT JOIN machine_assignment active_assignment
           ON active_assignment.machine_id=tail.id AND active_assignment.unassigned_at IS NULL
         LEFT JOIN machine_pairing active_pairing
           ON active_pairing.tailstock_machine_id=tail.id AND active_pairing.unpaired_at IS NULL
-        WHERE tm.pairing_role='tailstock' AND tm.pairing_group=?
+        WHERE (UPPER(tail.model_name_snapshot) LIKE 'ATTJ-%'
+               OR UPPER(tail.model_name_snapshot) LIKE 'HTTJ-%'
+               OR UPPER(tail.model_name_snapshot) LIKE 'RT-%'
+               OR UPPER(tail.model_name_snapshot) LIKE 'RTA-%'
+               OR UPPER(tail.model_name_snapshot) LIKE 'RTH-%'
+               OR UPPER(tail.model_name_snapshot)='RTH255'
+               OR UPPER(tail.model_name_snapshot) LIKE 'TTJ-%')
           AND tail.painted_at IS NOT NULL AND tail.center_height_microns IS NOT NULL
           AND active_assignment.id IS NULL AND active_pairing.id IS NULL
           AND (SELECT COUNT(*) FROM machine_assignment used
                WHERE used.order_line_id=sol.id AND used.unassigned_at IS NULL) < sol.required_qty
           AND ABS(tail.center_height_microns-?) <= 10
-        ORDER BY difference_microns, tail.painted_at, tail.product_serial
+        ORDER BY tail.product_serial
         """,
-        (body["center_height_microns"], body["order_id"], body["pairing_group"], body["center_height_microns"]),
+        (body["center_height_microns"], body["order_id"], body["center_height_microns"]),
     ).fetchall()
     return body, candidates
 
 
-def list_pending_tailstock_pairings():
+def get_order_tailstock_recommendations(order_id):
+    """Return each body in an order that is ready for a manual tailstock choice."""
+    recommendations = []
+    for body in list_pending_tailstock_pairings(order_id):
+        if body["center_height_microns"] is None:
+            recommendations.append({"body": body, "candidates": [], "waiting_for_measurement": True})
+            continue
+        try:
+            matched_body, candidates = get_tailstock_candidates(body["body_assignment_id"])
+        except ValueError:
+            continue
+        recommendations.append({"body": matched_body, "candidates": candidates, "waiting_for_measurement": False})
+    return recommendations
+
+
+def list_pending_tailstock_pairings(order_id=None):
+    params = []
+    order_filter = ""
+    if order_id:
+        order_filter = " AND so.id=?"
+        params.append(order_id)
     return get_db().execute(
-        """
+        f"""
         SELECT ma.id AS body_assignment_id, pm.product_serial, pm.model_name_snapshot,
-               pm.center_height_microns, so.order_no, mm.pairing_group
+               pm.center_height_microns, so.order_no
         FROM machine_assignment ma
         JOIN production_machine pm ON pm.id=ma.machine_id
-        JOIN model_master mm ON mm.id=pm.model_id
         JOIN sales_order_line sol ON sol.id=ma.order_line_id
         JOIN sales_order so ON so.id=sol.order_id
         LEFT JOIN machine_pairing pairing ON pairing.body_assignment_id=ma.id AND pairing.unpaired_at IS NULL
-        WHERE ma.unassigned_at IS NULL AND so.is_active=1 AND mm.pairing_role='body'
+        WHERE ma.unassigned_at IS NULL AND so.is_active=1
           AND pairing.id IS NULL
+          AND NOT (UPPER(pm.model_name_snapshot) LIKE 'ATTJ-%'
+                   OR UPPER(pm.model_name_snapshot) LIKE 'HTTJ-%'
+                   OR UPPER(pm.model_name_snapshot) LIKE 'RT-%'
+                   OR UPPER(pm.model_name_snapshot) LIKE 'RTA-%'
+                   OR UPPER(pm.model_name_snapshot) LIKE 'RTH-%'
+                   OR UPPER(pm.model_name_snapshot)='RTH255'
+                   OR UPPER(pm.model_name_snapshot) LIKE 'TTJ-%')
           AND EXISTS (
               SELECT 1
               FROM sales_order_line tail_line
               JOIN model_master tail_model ON tail_model.id=tail_line.model_id
               WHERE tail_line.order_id=sol.order_id
-                AND tail_model.pairing_role='tailstock'
-                AND tail_model.pairing_group=mm.pairing_group
+                AND (UPPER(tail_model.model_name) LIKE 'ATTJ-%'
+                     OR UPPER(tail_model.model_name) LIKE 'HTTJ-%'
+                     OR UPPER(tail_model.model_name) LIKE 'RT-%'
+                     OR UPPER(tail_model.model_name) LIKE 'RTA-%'
+                     OR UPPER(tail_model.model_name) LIKE 'RTH-%'
+                     OR UPPER(tail_model.model_name)='RTH255'
+                     OR UPPER(tail_model.model_name) LIKE 'TTJ-%')
                 AND (SELECT COUNT(*) FROM machine_assignment used
                      WHERE used.order_line_id=tail_line.id AND used.unassigned_at IS NULL) < tail_line.required_qty
           )
+        {order_filter}
         ORDER BY pm.center_height_microns IS NULL DESC, so.order_no, pm.product_serial
-        """
+        """,
+        params,
     ).fetchall()
 
 
@@ -1046,9 +1211,8 @@ def assign_machine(machine_id, order_line_id, operator_name):
         raise ValueError("找不到可配單的機台或有效訂單明細")
     if machine["model_id"] != line["model_id"]:
         raise ValueError("製號機型與訂單需求機型不一致")
-    role = db.execute("SELECT pairing_role FROM model_master WHERE id=?", (machine["model_id"],)).fetchone()[0]
-    if role == "tailstock":
-        raise ValueError("尾座必須從「尾座配對」依本體中心高度完成配單")
+    if is_tailstock_model(machine["model_name_snapshot"]):
+        raise ValueError("尾座必須由訂單頁的中心高推薦完成配單")
     if not machine["painted_at"]:
         raise ValueError("\u8acb\u5148\u767b\u8a18\u5674\u6f06\u5b8c\u6210\u5165\u5eab\uff0c\u624d\u53ef\u914d\u55ae")
     if db.execute("SELECT 1 FROM machine_assignment WHERE machine_id=? AND unassigned_at IS NULL", (machine_id,)).fetchone():
@@ -1107,9 +1271,8 @@ def assign_machines(machine_ids, order_line_id, operator_name):
     for machine in machines:
         if machine["model_id"] != line["model_id"]:
             raise ValueError("選取的機台與訂單需求機型不一致")
-        role = db.execute("SELECT pairing_role FROM model_master WHERE id=?", (machine["model_id"],)).fetchone()[0]
-        if role == "tailstock":
-            raise ValueError("尾座必須從「尾座配對」依本體中心高度完成配單")
+        if is_tailstock_model(machine["model_name_snapshot"]):
+            raise ValueError("尾座必須由訂單頁的中心高推薦完成配單")
         if not machine["painted_at"]:
             raise ValueError("選取的機台尚未登記噴漆完成入庫")
         if machine["assignment_id"]:
@@ -1185,6 +1348,34 @@ def mark_machine_painted(machine_id, painted_at, operator_name):
     db.commit()
 
 
+def mark_machines_painted(machine_ids, painted_at, operator_name):
+    try:
+        machine_ids = list(dict.fromkeys(int(machine_id) for machine_id in machine_ids))
+        painted_at = date.fromisoformat((painted_at or "").strip()).isoformat()
+    except (TypeError, ValueError) as exc:
+        raise ValueError("請選擇機台並確認噴漆完成日期") from exc
+    if not machine_ids:
+        raise ValueError("請至少勾選一台機台")
+    db = get_db()
+    placeholders = ",".join("?" for _ in machine_ids)
+    machines = db.execute(
+        f"SELECT id,product_serial,painted_at FROM production_machine WHERE id IN ({placeholders})",
+        machine_ids,
+    ).fetchall()
+    if len(machines) != len(machine_ids) or any(machine["painted_at"] for machine in machines):
+        raise ValueError("部分機台已入庫或不存在，請重新整理清單")
+    now = utc_now()
+    try:
+        for machine in machines:
+            db.execute("UPDATE production_machine SET painted_at=?,updated_at=? WHERE id=?", (painted_at, now, machine["id"]))
+            add_audit("paint_complete", "production_machine", str(machine["id"]), {"painted_at": painted_at}, operator_name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return [machine["product_serial"] for machine in machines]
+
+
 def mark_machine_painted_by_serial(product_serial, painted_at, operator_name):
     """Register paint completion from the serial number recorded on site."""
     product_serial = validate_text(product_serial, "機台號碼")
@@ -1249,8 +1440,8 @@ def create_batch(model_id, manufacturing_year, starting_number, product_count, o
         product_count = int(product_count)
     except (TypeError, ValueError) as exc:
         raise ValueError("製作年份、起始流水號與台數都必須是正整數") from exc
-    if not 2000 <= manufacturing_year <= 2099 or starting_number < 1 or product_count < 1:
-        raise ValueError("製作年份需為 2000–2099，起始流水號與台數必須是正整數")
+    if not 2010 <= manufacturing_year <= 2108 or starting_number < 1 or product_count < 1:
+        raise ValueError("製作年份需為 2010–2108，起始流水號與台數必須是正整數")
     operator_name = validate_text(operator_name, "組裝人員")
     db = get_db()
     model = db.execute("SELECT * FROM model_master WHERE id=? AND is_active=1", (model_id,)).fetchone()
@@ -1260,7 +1451,7 @@ def create_batch(model_id, manufacturing_year, starting_number, product_count, o
     serial_prefix = model["serial_prefix"] or infer_serial_prefix(model["model_name"], model["model_code"])
     if not serial_prefix:
         raise ValueError("此機型尚未設定製號字首，請至機型主檔設定")
-    year_marker = f"{(manufacturing_year + 1) % 100:02d}"
+    year_marker = f"{manufacturing_year - 2009:02d}"
     serials = [f"{serial_prefix}{year_marker}-{number:02d}" for number in range(starting_number, starting_number + product_count)]
     placeholders = ",".join("?" for _ in serials)
     if assembly_stage:
@@ -1288,6 +1479,52 @@ def create_batch(model_id, manufacturing_year, starting_number, product_count, o
         db.execute("INSERT INTO job_run(job_run_id,batch_id,model_id,machine_id,product_serial,manufacturing_year,assembly_stage,model_name_snapshot,model_code_snapshot,machine_no_snapshot,number_semantics_snapshot,planned_qty,status,operator_name,created_at,updated_at) VALUES(?,?,?,NULL,?,?,?,?,?,NULL,'unknown',NULL,'created',?,?,?)", (job_id, batch_id, model_id, serial, manufacturing_year, assembly_stage, model["model_name"], model["model_code"], operator_name, now, now))
     add_audit("create", "production_batch", batch_id, {"job_count": len(job_ids), "manufacturing_year": manufacturing_year, "assembly_stage": assembly_stage, "serials": serials}, operator_name)
     db.commit()
+    return batch_id, job_ids
+
+
+def create_serial_list_batch(model_id, serial_text, operator_name):
+    """Create one TTJ-family assembly batch from painted bodies with known serials."""
+    operator_name = validate_text(operator_name, "組裝人員")
+    db = get_db()
+    model = db.execute("SELECT * FROM model_master WHERE id=? AND is_active=1", (model_id,)).fetchone()
+    if not model or assembly_model_group(model["model_name"]) != "ttj":
+        raise ValueError("請選擇有效的 TTJ 系列機型")
+    entries = [(number, line.strip().upper()) for number, line in enumerate((serial_text or "").splitlines(), 1) if line.strip()]
+    if not entries:
+        raise ValueError("請至少填入一格完整製號")
+    if len(entries) > 30:
+        raise ValueError("每批最多輸入 30 台尾座製號")
+    serials = []
+    seen = set()
+    for line_number, serial in entries:
+        if not CODE_RE.fullmatch(serial):
+            raise ValueError(f"第 {line_number} 格製號格式不正確，請輸入完整製號且不要包含空白")
+        if serial in seen:
+            raise ValueError(f"第 {line_number} 格製號重複：{serial}")
+        seen.add(serial)
+        serials.append(serial)
+    placeholders = ",".join("?" for _ in serials)
+    existing = db.execute(
+        f"SELECT product_serial FROM job_run WHERE product_serial COLLATE NOCASE IN ({placeholders}) UNION SELECT product_serial FROM production_machine WHERE product_serial COLLATE NOCASE IN ({placeholders}) UNION SELECT machine_no_snapshot FROM job_run WHERE machine_no_snapshot COLLATE NOCASE IN ({placeholders})",
+        [*serials, *serials, *serials],
+    ).fetchall()
+    if existing:
+        raise ValueError("以下製號已存在：" + "、".join(sorted(row[0] for row in existing)))
+    now = utc_now()
+    batch_id = new_id()
+    batch_no = "B-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + batch_id[:6].upper()
+    try:
+        db.execute("INSERT INTO production_batch(batch_id,batch_no,selection_mode,assembly_stage,operator_name,created_at) VALUES(?,?,?,?,?,?)", (batch_id, batch_no, "serial_list", None, operator_name, now))
+        job_ids = []
+        for serial in serials:
+            job_id = new_id()
+            job_ids.append(job_id)
+            db.execute("INSERT INTO job_run(job_run_id,batch_id,model_id,machine_id,product_serial,manufacturing_year,assembly_stage,model_name_snapshot,model_code_snapshot,machine_no_snapshot,number_semantics_snapshot,planned_qty,status,operator_name,created_at,updated_at) VALUES(?,?,?,NULL,?,NULL,NULL,?,?,NULL,'unknown',NULL,'created',?,?,?)", (job_id, batch_id, model_id, serial, model["model_name"], model["model_code"], operator_name, now, now))
+        add_audit("create", "production_batch", batch_id, {"job_count": len(job_ids), "serials": serials, "selection_mode": "serial_list"}, operator_name)
+        db.commit()
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        raise ValueError("製號已存在，請重新確認本批輸入") from exc
     return batch_id, job_ids
 
 
@@ -1348,7 +1585,7 @@ def ensure_barcodes(batch_id):
     jobs = db.execute("SELECT * FROM job_run WHERE batch_id=? ORDER BY id", (batch_id,)).fetchall()
     now = utc_now()
     batch = get_batch(batch_id)
-    if batch["selection_mode"] == "serial_range" or get_setting("batch_scan_mode", "batch") == "batch":
+    if batch["selection_mode"] in {"serial_range", "serial_list"} or get_setting("batch_scan_mode", "batch") == "batch":
         for kind in ("START", "FINISH"):
             payload = make_batch_payload(kind, batch, jobs)
             db.execute("INSERT OR IGNORE INTO barcode_record(batch_id,barcode_scope,barcode_type,payload,created_at) VALUES(?,?,?,?,?)", (batch_id, "batch", kind, payload, now))
@@ -1359,6 +1596,40 @@ def ensure_barcodes(batch_id):
                 db.execute("INSERT OR IGNORE INTO barcode_record(job_run_id,barcode_scope,barcode_type,payload,created_at) VALUES(?,?,?,?,?)", (job["job_run_id"], "job_run", kind, payload, now))
     db.commit()
     return jobs
+
+
+def complete_batch_for_test(batch_id, operator_name="測試略過條碼"):
+    """Complete a brand-new batch through the normal scan path for local testing."""
+    db = get_db()
+    batch = get_batch(batch_id)
+    if not batch:
+        raise ValueError("找不到報工批次")
+    jobs = ensure_barcodes(batch_id)
+    if not jobs or any(job["status"] != "created" for job in jobs):
+        raise ValueError("僅能略過尚未開始的測試批次")
+    records = db.execute(
+        """
+        SELECT * FROM barcode_record
+        WHERE batch_id=? OR job_run_id IN (SELECT job_run_id FROM job_run WHERE batch_id=?)
+        ORDER BY barcode_scope, job_run_id, CASE barcode_type WHEN 'START' THEN 0 ELSE 1 END
+        """,
+        (batch_id, batch_id),
+    ).fetchall()
+    batch_records = [record for record in records if record["barcode_scope"] == "batch"]
+    if batch_records:
+        start = next(record for record in batch_records if record["barcode_type"] == "START")
+        finish = next(record for record in batch_records if record["barcode_type"] == "FINISH")
+        results = [scan(start["payload"], operator_name), scan(finish["payload"], operator_name)]
+    else:
+        starts = [record for record in records if record["barcode_type"] == "START"]
+        finishes = [record for record in records if record["barcode_type"] == "FINISH"]
+        results = [scan(record["payload"], operator_name) for record in starts]
+        results.extend(scan(record["payload"], operator_name) for record in finishes)
+    if any(result["result"] != "success" for result in results):
+        raise ValueError("測試略過條碼失敗，請查看掃描紀錄")
+    add_audit("test_complete_batch", "production_batch", batch_id, {"job_count": len(jobs)}, operator_name)
+    db.commit()
+    return len(jobs)
 
 
 def scan(payload, operator_name="scanner"):
@@ -1402,6 +1673,8 @@ def scan(payload, operator_name="scanner"):
             db.execute("INSERT INTO scan_event(event_id,payload,barcode_type,job_run_id,result,message,scanned_at,operator_name) VALUES(?,?,?,?,?,?,?,?)", (event_id, payload, kind, None, result, message, scanned_at, operator_name))
             if result == "success" and kind == "FINISH":
                 sync_production_management()
+                if candidates[0]["selection_mode"] == "serial_list":
+                    confirm_prepainted_batch(batch_id, scanned_at, operator_name)
             db.commit()
             return {"event_id": event_id, "result": result, "message": message, "scanned_at": scanned_at}
 

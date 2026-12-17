@@ -1,0 +1,13 @@
+.assembly-flow-page{max-width:1108px;margin:18px auto 0}
+.assembly-flow-page>h1{margin:0 0 28px;font-size:2rem;line-height:1.25}
+.assembly-flow-panel{margin:0;padding:24px 22px;border-color:#ead8d6;box-shadow:0 2px 8px #7a3e4210}
+.assembly-flow-panel h2{margin:0 0 20px;font-size:1.35rem}
+.assembly-flow-panel>.muted{margin:0 0 20px;color:#806867}
+.assembly-flow-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.assembly-flow-card{display:flex;flex-direction:column;gap:8px;padding:22px;border:1px solid #c9a9a5;border-radius:10px;background:#fff;color:#2d2020;text-decoration:none}
+.assembly-flow-card:hover,.assembly-flow-card:focus-visible{border-color:#9a5052;background:#f8eeec;outline:2px solid #9a5052;outline-offset:2px}
+.assembly-flow-card strong{font-size:1.25rem;color:#9a5052}
+.assembly-flow-card span{color:#806867}
+.assembly-flow-links{display:flex;flex-wrap:wrap;gap:14px;margin:20px 0;color:#806867}
+.assembly-flow-links a{color:#9a5052}
+@media(max-width:700px){.assembly-flow-page{margin-top:0}.assembly-flow-page>h1{font-size:1.7rem;margin-bottom:18px}.assembly-flow-cards{grid-template-columns:1fr}}

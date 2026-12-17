@@ -4,7 +4,7 @@
 <p class="muted">保留最近建立的批次，貼紙損壞時可重新開啟原本的標籤預覽列印。重新列印不會建立新的製號或條碼；刪除批次前會先建立資料庫備份。</p>
 <section class="panel table-wrap">
   <table>
-    <tr><th>建立時間</th><th>機型</th><th>組裝階段</th><th>製號範圍</th><th>台數</th><th>組裝人員</th><th>操作</th></tr>
+    <tr><th>建立時間</th><th>機型</th><th>組裝階段</th><th>製號</th><th>台數</th><th>組裝人員</th><th>操作</th></tr>
     {% for batch in batches %}
     <tr>
       <td>{{ format_datetime(batch.created_at) }}</td>

@@ -273,6 +273,10 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (12, utc_now()))
     migrate_center_height_pairing(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (13, utc_now()))
+    migrate_serial_prefix_casing(db)
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (14, utc_now()))
+    migrate_serial_prefix_non_s_casing(db)
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (15, utc_now()))
     if needs_batch_mode_migration:
         db.execute("UPDATE app_settings SET value='batch', updated_at=? WHERE key='batch_scan_mode'", (utc_now(),))
     db.execute(
@@ -385,6 +389,27 @@ def migrate_center_height_pairing(db):
     )
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_body_pairing ON machine_pairing(body_machine_id) WHERE unpaired_at IS NULL")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_active_tailstock_pairing ON machine_pairing(tailstock_machine_id) WHERE unpaired_at IS NULL")
+
+
+def migrate_serial_prefix_casing(db):
+    """Format only *S master prefixes as Ss/As/Bs while preserving history."""
+    if db.execute("SELECT 1 FROM schema_migrations WHERE version=14").fetchone():
+        return
+    db.execute(
+        """
+        UPDATE model_master
+        SET serial_prefix=UPPER(SUBSTR(serial_prefix, 1, 1)) || 's'
+        WHERE LENGTH(serial_prefix)=2 AND UPPER(SUBSTR(serial_prefix, 2, 1))='S'
+        """
+    )
+
+
+def migrate_serial_prefix_non_s_casing(db):
+    """Restore known non-S prefixes changed by the short-lived version 14 rule."""
+    if db.execute("SELECT 1 FROM schema_migrations WHERE version=15").fetchone():
+        return
+    db.execute("UPDATE model_master SET serial_prefix='ER' WHERE serial_prefix='Er'")
+    db.execute("UPDATE model_master SET serial_prefix='CR' WHERE serial_prefix='Cr'")
 
 
 def migrate_sales_order_details(db):

@@ -5,7 +5,7 @@ import pytest
 
 from app import create_app as build_app
 from app.db import get_db
-from app.services import add_sales_order_line, assign_machine, backup_database, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, ensure_barcodes, format_datetime, format_duration, get_job, get_tailstock_candidates, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, verify_sqlite_backup
+from app.services import add_sales_order_line, assign_machine, backup_database, complete_batch_for_test, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, create_serial_list_batch, delete_assembly_worker, delete_batch, ensure_barcodes, format_datetime, format_duration, get_assembly_worker, get_job, get_order_tailstock_recommendations, get_tailstock_candidates, is_tailstock_model, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, update_assembly_worker, verify_sqlite_backup
 
 
 def setup_data(app):
@@ -64,7 +64,8 @@ def test_job_create_manual_selection_creates_expected_batch(client, app):
     assert form.status_code == 200
     form_text = form.get_data(as_text=True)
     assert "起始流水號" in form_text
-    assert "本批台數" in form_text
+    assert "結束流水號" in form_text
+    assert "本批台數（自動計算）" in form_text
     assert "HR-255 — 製號字首：E" in form_text
     for removed in ("工單號", "產品批號", "製程", "計畫數量", "機台數字"):
         assert removed not in form_text
@@ -72,14 +73,39 @@ def test_job_create_manual_selection_creates_expected_batch(client, app):
         "model_id": str(model_id),
         "manufacturing_year": "2026",
         "starting_number": "10",
-        "product_count": "10",
+        "ending_number": "19",
         "operator_name": "operator",
     })
     assert response.status_code == 302
     with app.app_context():
         jobs = get_db().execute("SELECT product_serial,machine_id,machine_no_snapshot,planned_qty,manufacturing_year FROM job_run ORDER BY id").fetchall()
-        assert [row["product_serial"] for row in jobs] == [f"E27-{i}" for i in range(10, 20)]
+        assert [row["product_serial"] for row in jobs] == [f"E17-{i}" for i in range(10, 20)]
         assert all(row["machine_id"] is None and row["machine_no_snapshot"] is None and row["planned_qty"] is None and row["manufacturing_year"] == 2026 for row in jobs)
+
+
+def test_job_create_rejects_an_ending_number_before_the_start(client, app):
+    model_id, _ = setup_data(app)
+    with app.app_context():
+        create_assembly_worker("operator")
+    response = client.post("/jobs", data={
+        "model_id": str(model_id),
+        "manufacturing_year": "2026",
+        "starting_number": "20",
+        "ending_number": "19",
+        "operator_name": "operator",
+    }, follow_redirects=True)
+    assert "結束流水號不得小於起始流水號" in response.get_data(as_text=True)
+    with app.app_context():
+        assert get_db().execute("SELECT COUNT(*) FROM production_batch").fetchone()[0] == 0
+
+
+def test_assembly_worker_can_be_renamed_or_deleted_without_changing_history(app):
+    with app.app_context():
+        worker_id = create_assembly_worker("王小名")
+        update_assembly_worker(worker_id, "王小明")
+        assert get_assembly_worker("王小明")["id"] == worker_id
+        delete_assembly_worker(worker_id)
+        assert get_assembly_worker("王小明") is None
 
 
 def test_five_axis_stage_is_required_and_standard_four_axis_is_disabled(client, app):
@@ -101,7 +127,7 @@ def test_five_axis_stage_is_required_and_standard_four_axis_is_disabled(client, 
         "model_id": str(five_axis_id),
         "manufacturing_year": "2026",
         "starting_number": "1",
-        "product_count": "1",
+        "ending_number": "1",
         "operator_name": "operator",
     })
     assert missing_stage.status_code == 302
@@ -112,7 +138,7 @@ def test_five_axis_stage_is_required_and_standard_four_axis_is_disabled(client, 
         "model_id": str(five_axis_id),
         "manufacturing_year": "2026",
         "starting_number": "1",
-        "product_count": "1",
+        "ending_number": "1",
         "operator_name": "operator",
         "assembly_stage": "旋",
     })
@@ -138,7 +164,7 @@ def test_five_axis_same_serial_can_be_created_once_per_stage(app):
         stages = get_db().execute(
             "SELECT product_serial,assembly_stage FROM job_run ORDER BY id"
         ).fetchall()
-        assert [(row["product_serial"], row["assembly_stage"]) for row in stages] == [("SS27-01", "旋"), ("SS27-01", "傾")]
+        assert [(row["product_serial"], row["assembly_stage"]) for row in stages] == [("Ss17-01", "旋"), ("Ss17-01", "傾")]
         with pytest.raises(ValueError, match="製號已存在"):
             create_batch(model_id, 2026, 1, 1, "operator", "旋")
         assert rotate_batch != tilt_batch
@@ -154,8 +180,19 @@ def test_finished_standard_job_enters_traceable_production_inventory(app):
         assert scan(payloads["FINISH"])["result"] == "success"
         summary, machines = production_inventory()
         assert [(row["model_name_snapshot"], row["completed_count"], row["pending_paint_count"], row["available_count"]) for row in summary] == [("HR-255", 1, 1, 0)]
-        assert [row["product_serial"] for row in machines] == ["E27-01"]
+        assert [row["product_serial"] for row in machines] == ["E17-01"]
         assert get_db().execute("SELECT COUNT(*) FROM production_machine").fetchone()[0] == 1
+
+
+def test_test_completion_uses_normal_scan_flow_without_hardware(app):
+    with app.app_context():
+        with pytest.raises(ValueError, match="找不到報工批次"):
+            complete_batch_for_test("missing")
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, job_ids = create_batch(model_id, 2026, 1, 2, "operator")
+        assert complete_batch_for_test(batch_id) == 2
+        assert all(get_job(job_id)["status"] == "finished" for job_id in job_ids)
+        assert [machine["product_serial"] for machine in production_inventory()[1]] == ["E17-01", "E17-02"]
 
 
 def test_five_axis_enters_inventory_only_after_all_four_stages_finish(app):
@@ -175,7 +212,7 @@ def test_five_axis_enters_inventory_only_after_all_four_stages_finish(app):
         scan(payloads["FINISH"])
         summary, machines = production_inventory()
         assert summary[0]["completed_count"] == 1
-        assert [row["product_serial"] for row in machines] == ["F27-01"]
+        assert [row["product_serial"] for row in machines] == ["F17-01"]
 
 
 def test_production_management_page_shows_inventory(client, app):
@@ -189,15 +226,47 @@ def test_production_management_page_shows_inventory(client, app):
         mark_machine_painted(production_inventory()[1][0]["id"], "2026-11-20", "admin")
     page = client.get("/production-management").get_data(as_text=True)
     assert "入庫機台紀錄" in page
+    assert "尚未入庫機台" in page
+    assert "目前沒有尚未入庫機台。" in page
     assert "噴漆完成登記" in page
     assert "機台號碼" in page
-    assert "請選擇有庫存的機型" in page
-    assert "請先從上方選擇有庫存的機型" in page
+    assert "全部機型" in page
+    assert "共 0 台" not in page
     selected_page = client.get(f"/production-management?model_id={model_id}").get_data(as_text=True)
-    assert "已入庫、尚未配單" in selected_page
+    assert "已入庫、尚未配單" not in selected_page
     assert "HR-255" in selected_page and "1 台" in selected_page
     assert "確認配單" not in selected_page
     assert "選擇需求單" not in selected_page
+
+
+def test_production_management_shows_all_models_by_default_and_paginates(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 17, "operator")
+        ensure_barcodes(batch_id)
+        payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
+        scan(payloads["START"])
+        scan(payloads["FINISH"])
+        for machine in production_inventory()[1]:
+            mark_machine_painted(machine["id"], "2026-11-30", "admin")
+    first = client.get("/production-management").get_data(as_text=True)
+    second = client.get("/production-management?page=2").get_data(as_text=True)
+    assert "E17-01" in first and "E17-15" in first and "E17-16" not in first
+    assert "E17-16" in second and "E17-17" in second and "E17-15" not in second
+
+
+def test_production_management_lists_finished_machines_waiting_for_paint(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        ensure_barcodes(batch_id)
+        payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
+        scan(payloads["START"])
+        scan(payloads["FINISH"])
+    page = client.get("/production-management").get_data(as_text=True)
+    assert "尚未入庫機台" in page
+    assert "E17-01" in page
+    assert "operator" in page
 
 
 def test_paint_completion_can_be_registered_by_completed_machine_serial(app):
@@ -208,13 +277,13 @@ def test_paint_completion_can_be_registered_by_completed_machine_serial(app):
         payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
         scan(payloads["START"])
         scan(payloads["FINISH"])
-        machine = mark_machine_painted_by_serial("e27-01", "2026-11-19", "admin")
+        machine = mark_machine_painted_by_serial("e17-01", "2026-11-19", "admin")
         assert machine["model_id"] == model_id
         assert production_inventory()[1][0]["painted_at"] == "2026-11-19"
         with pytest.raises(ValueError, match="已登記噴漆完成"):
-            mark_machine_painted_by_serial("E27-01", "2026-11-19", "admin")
+            mark_machine_painted_by_serial("E17-01", "2026-11-19", "admin")
         with pytest.raises(ValueError, match="找不到已完成組裝"):
-            mark_machine_painted_by_serial("E27-99", "2026-11-19", "admin")
+            mark_machine_painted_by_serial("E17-99", "2026-11-19", "admin")
 
 
 def test_paint_completion_route_registers_machine_by_serial(client, app):
@@ -225,9 +294,9 @@ def test_paint_completion_route_registers_machine_by_serial(client, app):
         payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
         scan(payloads["START"])
         scan(payloads["FINISH"])
-    response = client.post("/production-management/paint-complete", data={"product_serial": "E27-01", "painted_at": "2026-11-19"}, follow_redirects=True)
+    response = client.post("/production-management/paint-complete", data={"product_serial": "E17-01", "painted_at": "2026-11-19"}, follow_redirects=True)
     assert response.status_code == 200
-    assert "E27-01（HR-255）已登記噴漆完成並入庫" in response.get_data(as_text=True)
+    assert "E17-01（HR-255）已登記噴漆完成並入庫" in response.get_data(as_text=True)
     with app.app_context():
         assert production_inventory()[1][0]["painted_at"] == "2026-11-19"
 
@@ -429,6 +498,30 @@ def test_order_delete_removes_order_history_and_releases_assigned_machines(clien
         assert production_inventory()[0][0]["available_count"] == 1
 
 
+def test_delete_completed_batch_removes_its_machine_and_assignment_records(app, tmp_path):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        ensure_barcodes(batch_id)
+        payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
+        assert scan(payloads["START"])["result"] == "success"
+        assert scan(payloads["FINISH"])["result"] == "success"
+        machine = production_inventory()[1][0]
+        mark_machine_painted(machine["id"], "2026-12-17", "admin")
+        order_id = create_sales_order("SO-TEST-BATCH", "", "admin", [(model_id, 1)])
+        line_id = get_db().execute("SELECT id FROM sales_order_line WHERE order_id=?", (order_id,)).fetchone()[0]
+        assign_machine(machine["id"], line_id, "admin")
+
+        delete_batch(batch_id, batch_id, "刪除", tmp_path / "backups")
+
+        db = get_db()
+        assert db.execute("SELECT COUNT(*) FROM production_batch WHERE batch_id=?", (batch_id,)).fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM production_machine").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM machine_assignment").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM sales_order WHERE id=?", (order_id,)).fetchone()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
 def test_paint_completion_creates_stock_then_assignment_can_be_cancelled(app):
     with app.app_context():
         model_id = create_model("HR-255", "HR255", serial_prefix="E")
@@ -470,7 +563,7 @@ def test_machine_master_is_not_part_of_new_product_flow(client, app):
     with app.app_context():
         model_id = create_model("HR-255", "HR255")
 
-    home = client.get("/assembly")
+    home = client.get("/assembly/overview")
     assert home.status_code == 200
     assert "機台主檔" not in home.get_data(as_text=True)
 
@@ -568,7 +661,7 @@ def test_job_create_invalid_manual_selection_does_not_create_partial_batch(clien
         "model_id": str(model_id),
         "manufacturing_year": "2026",
         "starting_number": "1",
-        "product_count": "0",
+        "ending_number": "0",
         "operator_name": "operator",
     })
     assert response.status_code == 302
@@ -593,7 +686,19 @@ def test_model_prefix_mapping_and_year_marker(app):
         for name, code, prefix in examples:
             model_id = create_model(name, code)
             batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
-            assert get_db().execute("SELECT product_serial FROM job_run WHERE batch_id=?", (batch_id,)).fetchone()[0] == f"{prefix}27-01"
+            assert get_db().execute("SELECT product_serial FROM job_run WHERE batch_id=?", (batch_id,)).fetchone()[0] == f"{prefix}17-01"
+
+
+def test_serial_prefixes_are_stored_and_issued_in_title_case(app):
+    with app.app_context():
+        ss_model = create_model("SS-TEST", "SSTEST", serial_prefix="SS")
+        as_model = create_model("AS-TEST", "ASTEST", serial_prefix="AS")
+        assert get_db().execute("SELECT serial_prefix FROM model_master WHERE id=?", (ss_model,)).fetchone()[0] == "Ss"
+        assert get_db().execute("SELECT serial_prefix FROM model_master WHERE id=?", (as_model,)).fetchone()[0] == "As"
+        er_model = create_model("ER-TEST", "ERTEST", serial_prefix="ER")
+        assert get_db().execute("SELECT serial_prefix FROM model_master WHERE id=?", (er_model,)).fetchone()[0] == "ER"
+        batch_id, _ = create_batch(ss_model, 2026, 1, 1, "operator")
+        assert get_db().execute("SELECT product_serial FROM job_run WHERE batch_id=?", (batch_id,)).fetchone()[0] == "Ss17-01"
 
 
 def test_report_filter_print_and_export_use_product_serial(client, app, tmp_path):
@@ -604,14 +709,14 @@ def test_report_filter_print_and_export_use_product_serial(client, app, tmp_path
     with app.app_context():
         batch_id, _ = create_batch(model_id, 2026, 10, 2, "operator")
         ensure_barcodes(batch_id)
-        rows = query_report({"machine_no": "E27-11"})
-        assert len(rows) == 1 and rows[0]["product_serial"] == "E27-11"
+        rows = query_report({"machine_no": "E17-11"})
+        assert len(rows) == 1 and rows[0]["product_serial"] == "E17-11"
         output = tmp_path / "report.xlsx"
         export_xlsx(query_report({}), output)
         workbook = load_workbook(output, read_only=True)
         assert workbook.sheetnames == ["明細", "員工統計"]
         assert [cell.value for cell in workbook["明細"][1]] == ["機型", "製號", "組裝階段", "狀態", "開始時間", "結束時間", "時長", "組裝人員"]
-        assert workbook["明細"]["B2"].value in {"E27-10", "E27-11"}
+        assert workbook["明細"]["B2"].value in {"E17-10", "E17-11"}
         assert [cell.value for cell in workbook["員工統計"][1]] == ["組裝人員", "組裝數量", "已完成", "進行中", "未開始", "已取消", "完成率"]
         assert workbook["員工統計"]["A2"].value == "operator"
         assert workbook["員工統計"]["B2"].value == 2
@@ -619,7 +724,7 @@ def test_report_filter_print_and_export_use_product_serial(client, app, tmp_path
     preview = client.get(f"/batches/{batch_id}/print").get_data(as_text=True)
     assert '<strong>HR-255</strong>' in preview
     assert 'class="thermal-details"' in preview
-    assert "E27-10~E27-11" in preview
+    assert "E17-10~E17-11" in preview
     assert '<span class="thermal-count">2台</span>' in preview
     assert '<span class="thermal-worker">operator</span>' in preview
     assert preview.index('<strong>HR-255</strong>') < preview.index('<span class="thermal-count">2台</span>') < preview.index('class="thermal-details"')
@@ -667,7 +772,7 @@ def test_recent_batches_reprint_reuses_original_batch_and_barcodes(client, app):
     recent_text = recent.get_data(as_text=True)
     assert "最近批次" in recent_text
     assert "HR-255" in recent_text
-    assert "E27-10~E27-11" in recent_text
+    assert "E17-10~E17-11" in recent_text
     assert batch_no not in recent_text
     assert f"/batches/{batch_id}/print" in recent_text
 
@@ -743,11 +848,11 @@ def test_model_form_uses_name_without_separate_code(client, app):
         model = get_db().execute("SELECT * FROM model_master WHERE model_name='AR-210'").fetchone()
         assert model["model_code"] == "AR-210"
         batch_id, _ = create_batch(model["id"], 2026, 1, 1, "operator")
-        assert get_db().execute("SELECT product_serial FROM job_run WHERE batch_id=?", (batch_id,)).fetchone()[0] == "C27-01"
+        assert get_db().execute("SELECT product_serial FROM job_run WHERE batch_id=?", (batch_id,)).fetchone()[0] == "C17-01"
 
     report = client.get("/reports?model_name=AR-210").get_data(as_text=True)
     assert "<td>AR-210</td>" in report
-    assert "C27-01" in report
+    assert "C17-01" in report
     client.post("/models", data={"model_name": "AR-210", "serial_prefix": "C"})
     with app.app_context():
         assert get_db().execute("SELECT COUNT(*) FROM model_master").fetchone()[0] == 1
@@ -866,31 +971,44 @@ def test_v3_migration_preserves_legacy_job_and_foreign_keys(tmp_path):
         assert get_db().execute("PRAGMA foreign_key_check").fetchall() == []
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_id") == 0
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_no_snapshot") == 0
-        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 13
+        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 15
 
 
-def test_center_height_tailstock_pairing_assigns_only_compatible_tailstock(app):
+def test_center_height_tailstock_pairing_uses_prefixes_and_allows_cross_model_matches(app):
     with app.app_context():
-        body_model = create_model("PAIR-BODY", "PAIRBODY", serial_prefix="PB", pairing_role="body", pairing_group="PAIR-1")
-        tail_model = create_model("PAIR-TAIL", "PAIRTAIL", serial_prefix="PT", pairing_role="tailstock", pairing_group="PAIR-1")
+        body_model = create_model("HR-255", "HR255", serial_prefix="E")
+        tail_model = create_model("RTA-170", "RTA170", serial_prefix="T")
         machine_ids = []
-        for model_id in (body_model, tail_model):
-            batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        for model_id, count in ((body_model, 1), (tail_model, 2)):
+            batch_id, _ = create_batch(model_id, 2026, 1, count, "operator")
             ensure_barcodes(batch_id)
             payloads = {row["barcode_type"]: row["payload"] for row in get_db().execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=?", (batch_id,)).fetchall()}
             scan(payloads["START"])
             scan(payloads["FINISH"])
-            machine = production_inventory(model_id)[1][0]
-            mark_machine_painted(machine["id"], "2026-11-26", "admin")
-            machine_ids.append(machine["id"])
+            for machine in production_inventory(model_id)[1]:
+                mark_machine_painted(machine["id"], "2026-11-26", "admin")
+                machine_ids.append(machine["id"])
         order_id = create_sales_order("SO-PAIR", "", "admin", [(body_model, 1), (tail_model, 1)])
         lines = {row["model_id"]: row["id"] for row in get_db().execute("SELECT id,model_id FROM sales_order_line WHERE order_id=?", (order_id,)).fetchall()}
         body_assignment_id = assign_machine(machine_ids[0], lines[body_model], "admin")
         record_center_height_by_serial(get_db().execute("SELECT product_serial FROM production_machine WHERE id=?", (machine_ids[0],)).fetchone()[0], "190.002", "三次元")
         record_center_height_by_serial(get_db().execute("SELECT product_serial FROM production_machine WHERE id=?", (machine_ids[1],)).fetchone()[0], "190.012", "三次元")
+        record_center_height_by_serial(get_db().execute("SELECT product_serial FROM production_machine WHERE id=?", (machine_ids[2],)).fetchone()[0], "189.997", "三次元")
+        assert is_tailstock_model("RTA-170")
+        assert not is_tailstock_model("HR-255")
         body, candidates = get_tailstock_candidates(body_assignment_id)
         assert body["center_height_microns"] == 190002
-        assert len(candidates) == 1 and candidates[0]["difference_microns"] == 10
+        assert [candidate["product_serial"] for candidate in candidates] == ["T17-01", "T17-02"]
+        assert [candidate["difference_microns"] for candidate in candidates] == [10, 5]
+        recommendations = get_order_tailstock_recommendations(order_id)
+        assert recommendations[0]["candidates"][0]["product_serial"] == "T17-01"
+        client = app.test_client()
+        with client.session_transaction() as session:
+            session["admin_unlocked"] = True
+        page = client.get(f"/orders/{order_id}/assignment").get_data(as_text=True)
+        assert "尾座推薦" in page
+        assert "建議尾座" in page and "T17-01" in page
+        get_db().commit()
         pair_tailstock(body_assignment_id, candidates[0]["tailstock_machine_id"], "admin")
         pairing = get_db().execute("SELECT * FROM machine_pairing").fetchone()
         assert pairing["height_difference_microns"] == -10
@@ -954,7 +1072,7 @@ def test_dashboard_status_cards_and_report_duration(client, app):
         assert format_duration("2026-10-16T08:00:00+00:00", "2026-10-17T09:05:06+00:00", "finished") == "1日 01:05:06"
         assert format_datetime("2026-10-19T03:15:20+00:00") == "2026-10-19 11:15:20"
 
-    home = client.get("/assembly")
+    home = client.get("/assembly/overview")
     assert home.status_code == 200
     assert b"href=\"/reports?status_group=incomplete\"" in home.data
     home_text = home.get_data(as_text=True)
@@ -965,7 +1083,7 @@ def test_dashboard_status_cards_and_report_duration(client, app):
         session["admin_unlocked"] = True
     incomplete = client.get("/reports?status_group=incomplete")
     assert incomplete.status_code == 200
-    assert "E27-01" in incomplete.get_data(as_text=True)
+    assert "E17-01" in incomplete.get_data(as_text=True)
     assert "未完成" in incomplete.get_data(as_text=True)
 
     with app.app_context():
@@ -982,11 +1100,107 @@ def test_root_is_system_switch(client):
     assert 'href="/center-height"' in page.get_data(as_text=True)
 
 
+def test_assembly_flow_selectors_and_model_groups(client, app):
+    with app.app_context():
+        assert is_tailstock_model("ATTJ-170")
+        assert is_tailstock_model("RTH255")
+        create_model("HR-255", "HR255")
+        create_model("RT-135", "RT135", serial_prefix="W")
+        create_model("RTA-170", "RTA170", serial_prefix="J")
+        create_model("RTH-255", "RTH255", serial_prefix="K")
+        create_model("ATTJ-170", "ATTJ170", serial_prefix="L")
+        create_model("HTTJ-170", "HTTJ170", serial_prefix="L")
+        create_model("TTJ-170", "TTJ170", serial_prefix="L")
+    home = client.get("/assembly").get_data(as_text=True)
+    assert 'href="/jobs/type"' in home
+    assert "報工掃描" in home and "報表匯出" in home
+    first = client.get("/jobs/type").get_data(as_text=True)
+    assert 'href="/jobs/new?flow=standard"' in first
+    assert 'href="/jobs/tailstock"' in first
+    tailstock = client.get("/jobs/tailstock").get_data(as_text=True)
+    assert 'href="/jobs/new?flow=r"' in tailstock
+    assert 'href="/jobs/new?flow=ttj"' in tailstock
+    standard = client.get("/jobs/new?flow=standard").get_data(as_text=True)
+    r_form = client.get("/jobs/new?flow=r").get_data(as_text=True)
+    ttj_form = client.get("/jobs/new?flow=ttj").get_data(as_text=True)
+    assert "HR-255" in standard and "TTJ-170" not in standard and "RT-135" not in standard
+    assert all(name in r_form for name in ("RT-135", "RTA-170", "RTH-255"))
+    assert "ATTJ-170" not in r_form
+    assert all(name in ttj_form for name in ("ATTJ-170", "HTTJ-170", "TTJ-170"))
+    assert "RT-135" not in ttj_form and ttj_form.count('<input name="serial_numbers"') == 30
+
+
+def test_ttj_nonconsecutive_serial_batch_scans_as_one_batch(client, app):
+    with app.app_context():
+        model_id = create_model("ATTJ-170", "ATTJ170", serial_prefix="L")
+        create_assembly_worker("王小明")
+    response = client.post("/jobs", data={"flow": "ttj", "model_id": model_id, "serial_numbers": ["L17-01", "", "L17-04", "L17-07"], "operator_name": "王小明"})
+    assert response.status_code == 302 and "/batches/" in response.location
+    with app.app_context():
+        db = get_db()
+        jobs = db.execute("SELECT product_serial FROM job_run ORDER BY id").fetchall()
+        assert [job["product_serial"] for job in jobs] == ["L17-01", "L17-04", "L17-07"]
+        batch = db.execute("SELECT batch_id,selection_mode FROM production_batch").fetchone()
+        assert batch["selection_mode"] == "serial_list"
+        records = db.execute("SELECT barcode_type,payload FROM barcode_record WHERE batch_id=? ORDER BY barcode_type DESC", (batch["batch_id"],)).fetchall()
+        assert len(records) == 2
+        assert scan(next(row["payload"] for row in records if row["barcode_type"] == "START"))["result"] == "success"
+        assert scan(next(row["payload"] for row in records if row["barcode_type"] == "FINISH"))["result"] == "success"
+        machines = db.execute("SELECT product_serial,painted_at FROM production_machine ORDER BY product_serial").fetchall()
+        assert [machine["product_serial"] for machine in machines] == ["L17-01", "L17-04", "L17-07"]
+        assert all(machine["painted_at"] for machine in machines)
+        assert len(db.execute("SELECT id FROM production_machine WHERE painted_at IS NOT NULL").fetchall()) == 3
+    preview = client.get(response.location).get_data(as_text=True)
+    assert "L17-01、L17-04、L17-07" in preview
+    recent = client.get("/batches/recent").get_data(as_text=True)
+    assert "L17-01、L17-04、L17-07" in recent
+
+
+def test_ttj_serial_list_rejects_duplicate_and_existing_serials(app):
+    with app.app_context():
+        attj = create_model("ATTJ-170", "ATTJ170", serial_prefix="L")
+        httj = create_model("HTTJ-170", "HTTJ170", serial_prefix="L")
+        with pytest.raises(ValueError, match="第 2 格製號重複"):
+            create_serial_list_batch(attj, "L17-01\nl17-01", "operator")
+        create_serial_list_batch(attj, "L17-01\nL17-04", "operator")
+        with pytest.raises(ValueError, match="L17-04"):
+            create_serial_list_batch(httj, "L17-04", "operator")
+        assert get_db().execute("SELECT COUNT(*) FROM production_batch").fetchone()[0] == 1
+
+
+def test_ttj_form_keeps_serials_on_validation_error(client, app):
+    with app.app_context():
+        model_id = create_model("TTJ-170", "TTJ170", serial_prefix="L")
+        create_assembly_worker("王小明")
+    response = client.post("/jobs", data={"flow": "ttj", "model_id": model_id, "serial_numbers": ["L17-03", "L17-03"], "operator_name": "王小明"})
+    assert response.status_code == 400
+    page = response.get_data(as_text=True)
+    assert "第 2 格製號重複" in page
+    assert page.count('value="L17-03"') == 2
+    with app.app_context():
+        assert get_db().execute("SELECT COUNT(*) FROM production_batch").fetchone()[0] == 0
+
+
+def test_ttj_thirty_slot_limit_and_label_summary(client, app):
+    with app.app_context():
+        model_id = create_model("TTJ-170", "TTJ170", serial_prefix="L")
+        serials = [f"L17-{number:02d}" for number in range(1, 31)]
+        batch_id, _ = create_serial_list_batch(model_id, "\n".join(serials), "operator")
+        ensure_barcodes(batch_id)
+        with pytest.raises(ValueError, match="最多輸入 30 台"):
+            create_serial_list_batch(model_id, "\n".join(f"L18-{number:02d}" for number in range(1, 32)), "operator")
+    preview = client.get(f"/batches/{batch_id}/print").get_data(as_text=True)
+    assert "L17-01、L17-02、L17-03 等 30 台" in preview
+    assert "L17-30" in preview
+
+
 def test_brand_returns_to_the_current_system_home(client):
     assignment_page = client.get("/orders").get_data(as_text=True)
     assert 'class="brand" href="/assignment"' in assignment_page
     assembly_page = client.get("/assembly").get_data(as_text=True)
     assert 'class="brand" href="/assembly"' in assembly_page
+    assert '<body class="assembly-theme">' in assembly_page
+    assert '<body class="assembly-theme">' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page
 
 
@@ -997,7 +1211,7 @@ def test_assignment_home_has_work_entries(client):
     assert 'href="/orders/new"' in body
     assert 'href="/orders"' in body
     assert 'href="/production-management"' in body
-    assert 'href="/tailstock-pairing"' in body
+    assert 'href="/tailstock-pairing"' not in body
     assert 'href="/completed-assignments"' not in body
 
 def test_report_status_group_filters_created_and_finished(client, app):
@@ -1013,7 +1227,7 @@ def test_report_status_group_filters_created_and_finished(client, app):
     assert "無資料" in client.get("/reports?status_group=incomplete").get_data(as_text=True)
     finished = client.get("/reports?status_group=finished")
     assert "已完成" in finished.get_data(as_text=True)
-    assert "E27-01" in finished.get_data(as_text=True)
+    assert "E17-01" in finished.get_data(as_text=True)
 
 
 def test_report_operator_dropdown_includes_inactive_and_historical_names(client, app):
@@ -1034,8 +1248,8 @@ def test_report_operator_dropdown_includes_inactive_and_historical_names(client,
 
     filtered = client.get("/reports", query_string={"operator_name": "王小明"}).get_data(as_text=True)
     assert '<option value="王小明" selected>王小明</option>' in filtered
-    assert "E27-01" in filtered
-    assert "E27-02" not in filtered
+    assert "E17-01" in filtered
+    assert "E17-02" not in filtered
     assert "共 1 筆產品" in filtered
 
 

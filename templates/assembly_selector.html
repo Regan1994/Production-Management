@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='assembly-selector.css') }}">{% endblock %}
+{% block content %}
+<div class="assembly-flow-page">
+  <h1>選擇組裝類型</h1>
+  <section class="panel assembly-flow-panel">
+    <h2>選擇產品類型</h2>
+    <p class="muted">請先選擇要建立報工的產品類型。</p>
+    <div class="assembly-flow-cards">
+      <a class="assembly-flow-card" href="{{ url_for('main.job_new', flow='standard') }}"><strong>四軸／五軸</strong><span>建立機台組裝報工，依流水號產生製號。</span></a>
+      <a class="assembly-flow-card" href="{{ url_for('main.tailstock_job_selector') }}"><strong>尾座</strong><span>依 R 系列或 TTJ 系列的組裝方式建立報工。</span></a>
+    </div>
+  </section>
+  <p class="assembly-flow-links"><a href="{{ url_for('main.assembly_home') }}">← 返回組裝首頁</a></p>
+</div>
+{% endblock %}

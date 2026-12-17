@@ -60,7 +60,7 @@ C:\Users\TJR_\Documents\ChatGPT\組裝配單系統\Production-Management\dist\TJ
 ├─ TJRAssemblyAssignment.exe
 ├─ templates\
 ├─ static\
-└─ instance\
+└─ instance.assembly\
    ├─ intjr.db
    └─ backups\
 ```
@@ -74,7 +74,7 @@ C:\Users\TJR_\Documents\ChatGPT\組裝配單系統\Production-Management\dist\TJ
 ## 下次部署步驟
 
 1. 將整個 `dist\TJRAssemblyAssignment` 資料夾複製到伺服器 `192.168.0.187`；不可只複製 EXE。
-2. 在伺服器上保留該資料夾的 `instance\`，它保存 SQLite 資料庫與備份；後續更新版本時不得覆蓋正式的 `instance\`。
+2. 在伺服器上保留該資料夾的 `instance.assembly\`，它保存 SQLite 資料庫與備份；後續更新版本時不得覆蓋正式的 `instance.assembly\`。
 3. 在 Windows 防火牆的私人網路允許 TCP `5001`。
 4. 啟動 `TJRAssemblyAssignment.exe`，從伺服器測試 `http://127.0.0.1:5001`，再從另一台內網電腦測試 `http://192.168.0.187:5001`。
 5. 確認後再決定是否需要建立 Windows 開機自動啟動；目前尚未建立服務或排程。

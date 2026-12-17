@@ -1,6 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 <section class="page-heading"><p class="eyebrow">配單系統</p><h1>入庫機台紀錄</h1></section>
+<p class="muted">TTJ 系列尾座先噴漆再組裝；完成組裝掃描後會直接顯示已噴漆，其入庫日期為組裝完成確認日。</p>
 
 <section class="panel">
   <h2>噴漆完成登記</h2>
@@ -18,10 +19,21 @@
 </section>
 
 <section class="panel">
+  <div class="inventory-panel-heading">
+    <div><h2>尚未入庫機台</h2><p class="muted">已完成組立、但尚未登記噴漆完成／入庫的機台。</p></div>
+    <strong class="stock-count">{{ pending_inventory_machines|length }} 台</strong>
+  </div>
+  {% if pending_inventory_machines %}<form method="post" action="{{ url_for('main.machine_paint_complete_selected') }}"><div class="filters"><label>噴漆完成日期<input type="date" name="painted_at" value="{{ today }}" required></label><button class="button primary">確認所選機台入庫</button></div><div class="table-wrap"><table>
+    <thead><tr><th>選取</th><th>機型</th><th>製號</th><th>完成組立時間</th><th>組裝人員</th></tr></thead>
+    <tbody>{% for machine in pending_inventory_machines %}<tr><td><input type="checkbox" name="machine_id" value="{{ machine.id }}" aria-label="選取 {{ machine.product_serial }} 入庫"></td><td>{{ machine.model_name_snapshot }}</td><td>{{ machine.product_serial }}</td><td>{{ format_datetime(machine.completed_at) }}</td><td>{{ machine.assembly_worker or '—' }}</td></tr>{% endfor %}</tbody>
+  </table></div></form>{% else %}<p class="empty">目前沒有尚未入庫機台。</p>{% endif %}
+</section>
+
+<section class="panel">
   <form method="get" class="filters">
     <label>機型
       <select name="model_id">
-        <option value="">請選擇有庫存的機型</option>
+        <option value="">全部機型</option>
         {% for model in stock_models %}<option value="{{ model.model_id }}" {% if selected_model_id == model.model_id %}selected{% endif %}>{{ model.model_name_snapshot }}（{{ model.available_count }} 台）</option>{% endfor %}
       </select>
     </label>
@@ -33,21 +45,21 @@
   <div class="inventory-panel-heading">
     <div>
       <h2>已入庫未配單機台</h2>
-      <p class="muted">此處僅供查看可用庫存。需要配單時，請先從需求單清單選擇訂單後進入配單。</p>
+      <p class="muted">此處僅供查看可用庫存。每頁最多顯示 15 台；需要配單時，請先從需求單清單選擇訂單後進入配單。</p>
     </div>
-    {% if selected_model_id and inventory_summary %}<div class="cards inventory-summary">{% for row in inventory_summary %}<div class="stat"><span>{{ row.model_name_snapshot }}</span><strong>{{ row.available_count }} 台</strong><small>已入庫、尚未配單</small></div>{% endfor %}</div>{% endif %}
+    {% if inventory_summary %}<div class="inventory-summary" aria-label="各機型可用庫存">{% for row in inventory_summary %}<span class="inventory-tag">{{ row.model_name_snapshot }}<strong>{{ row.available_count }} 台</strong></span>{% endfor %}</div>{% endif %}
   </div>
-  {% if not selected_model_id %}<p class="empty">請先從上方選擇有庫存的機型，再查看入庫明細。</p>
-  {% elif inventory_summary %}
+  {% if available_machines %}
   <div class="table-wrap"><table>
     <thead><tr><th>機型</th><th>製號</th><th>入庫日期</th><th>機台備註</th></tr></thead>
     <tbody>{% for machine in available_machines %}<tr>
       <td>{{ machine.model_name_snapshot }}</td>
       <td>{{ machine.product_serial }}</td>
       <td>{{ machine.painted_at }}</td>
-      <td><form method="post" action="{{ url_for('main.production_machine_note', machine_id=machine.id) }}" class="machine-note-form"><input type="hidden" name="model_id" value="{{ selected_model_id }}"><input name="note" value="{{ machine.note or '' }}" maxlength="200" placeholder="例如：高度精度待確認"><button class="button small">儲存</button></form></td>
+      <td><form method="post" action="{{ url_for('main.production_machine_note', machine_id=machine.id) }}" class="machine-note-form"><input type="hidden" name="model_id" value="{{ selected_model_id or '' }}"><input name="note" value="{{ machine.note or '' }}" maxlength="200" placeholder="例如：高度精度待確認"><button class="button small">儲存</button></form></td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {% else %}<p class="empty">此機型目前沒有已入庫且尚未配單的機台。</p>{% endif %}
+  {% if inventory_page_count > 1 %}<nav class="pagination" aria-label="入庫機台分頁"><span>共 {{ inventory_total }} 台・第 {{ inventory_page }} / {{ inventory_page_count }} 頁</span>{% if inventory_page > 1 %}<a class="button small" href="{{ url_for('main.production_management', model_id=selected_model_id, page=inventory_page - 1) }}">上一頁</a>{% endif %}{% if inventory_page < inventory_page_count %}<a class="button small" href="{{ url_for('main.production_management', model_id=selected_model_id, page=inventory_page + 1) }}">下一頁</a>{% endif %}</nav>{% endif %}
+  {% else %}<p class="empty">目前沒有已入庫且尚未配單的機台。</p>{% endif %}
 </section>
 {% endblock %}

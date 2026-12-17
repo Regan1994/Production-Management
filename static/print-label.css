@@ -101,7 +101,7 @@
 
 @media print {
   html, body { width: 60mm; height: auto; margin: 0; background: #fff; }
-  .topbar, .print-toolbar, .flash { display: none; }
+  .topbar, .print-toolbar, .flash, .serial-preview-list { display: none; }
   .container { width: 60mm; max-width: none; margin: 0; padding: 0; }
   .print-sheet { width: 60mm; margin: 0; padding: 0; }
   .thermal-label {

@@ -11,18 +11,15 @@
   </section>
   <section class="panel table-wrap">
     <h2>人員清單</h2>
-    <p class="muted">停用的人員不會出現在建立報工的選單中；既有報工紀錄會保留原姓名。</p>
+    <p class="muted">可修改或刪除姓名；既有報工紀錄會保留建立當時的原姓名。</p>
     <table>
       <tr><th>姓名</th><th>狀態</th><th>操作</th></tr>
       {% for worker in workers %}
       <tr>
-        <td>{{ worker.name }}</td>
+        <td><form id="worker-update-{{ worker.id }}" method="post" action="{{ url_for('main.assembly_worker_update', worker_id=worker.id) }}"><input name="name" value="{{ worker.name }}" required maxlength="100"></form></td>
         <td>{{ '啟用' if worker.is_active else '停用' }}</td>
         <td>
-          <form method="post" action="{{ url_for('main.assembly_worker_status', worker_id=worker.id) }}">
-            <input type="hidden" name="is_active" value="{{ 0 if worker.is_active else 1 }}">
-            <button class="button small">{{ '停用' if worker.is_active else '重新啟用' }}</button>
-          </form>
+          <div class="order-actions"><button form="worker-update-{{ worker.id }}" class="button small primary">儲存姓名</button><form method="post" action="{{ url_for('main.assembly_worker_status', worker_id=worker.id) }}"><input type="hidden" name="is_active" value="{{ 0 if worker.is_active else 1 }}"><button class="button small">{{ '停用' if worker.is_active else '重新啟用' }}</button></form><form method="post" action="{{ url_for('main.assembly_worker_delete', worker_id=worker.id) }}" onsubmit="return confirm('確定刪除組裝人員 {{ worker.name }}？既有報工紀錄不會被刪除。');"><button class="button small danger">刪除</button></form></div>
         </td>
       </tr>
       {% else %}

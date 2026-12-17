@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='assembly-selector.css') }}">{% endblock %}
+{% block content %}
+<div class="assembly-flow-page">
+  <h1>選擇尾座系列</h1>
+  <section class="panel assembly-flow-panel">
+    <h2>選擇尾座組裝方式</h2>
+    <p class="muted">依現場拿到的本體及製號方式選擇。</p>
+    <div class="assembly-flow-cards">
+      <a class="assembly-flow-card" href="{{ url_for('main.job_new', flow='r') }}"><strong>R 系列・連號輸入</strong><span>RT、RTA、RTH。組裝完再噴漆，輸入起始與結束流水號。</span></a>
+      <a class="assembly-flow-card" href="{{ url_for('main.job_new', flow='ttj') }}"><strong>TTJ 系列・逐筆輸入製號</strong><span>ATTJ、HTTJ、TTJ。已噴漆的本體依訂單組裝，一行輸入一個完整製號。</span></a>
+    </div>
+  </section>
+  <p class="assembly-flow-links"><a href="{{ url_for('main.job_type_selector') }}">← 返回組裝類型</a></p>
+</div>
+{% endblock %}
