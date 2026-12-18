@@ -20,6 +20,7 @@ py app.py
 - `ASSEMBLY_ASSIGNMENT_BROWSER_HOST`：主機自動開啟瀏覽器的位置；預設 `127.0.0.1`。
 - `ASSEMBLY_ASSIGNMENT_PORT`：連接埠；預設 `5001`。
 - `ASSEMBLY_ASSIGNMENT_SECRET_KEY`：正式環境應設定的隨機密鑰。
+- `ASSEMBLY_ASSIGNMENT_WORKFLOW_PASSWORD`：配單系統與中心高登錄的進入密碼；未設定時為 `12345`。
 
 伺服器部署時，資料庫應放在伺服器本機磁碟，不要放在共享網路磁碟或同步資料夾。Windows 防火牆只需對可信任的私人網路開放 TCP `5001`。
 
@@ -28,6 +29,13 @@ py app.py
 ```powershell
 pytest -q
 ```
+
+## 組裝首頁版次
+
+組裝首頁左下角顯示目前發行版次，文字統一設定在 `config.py` 的 `Config.APP_VERSION`。每次更換發行版次或重新交付現場版本時，將此值更新為「分支名稱（省略 `Assembly-` 前綴）-月日」；例如 `Assembly-Update1-adjust` 在 12 月 17 日的版次為 `Update1-adjust-1217`。完成打包並更新現場 EXE 後，應以現場組裝首頁左下角的版次確認載入的是新程式。
+
+配單系統與中心高登錄使用獨立密碼。從首頁進入或直接輸入相關頁面網址都會要求輸入密碼；返回系統選擇首頁後需重新解鎖。組裝作業仍可直接進入。
+舊的管理密碼與啟停設定已移除，組裝報表、主檔及系統設定不再使用該密碼。
 
 ## 重要設計
 

@@ -12,6 +12,6 @@ def app(tmp_path):
 def client(app):
     client = app.test_client()
     with client.session_transaction() as session:
-        session["admin_unlocked"] = True
+        session["workflow_unlocked"] = True
     return client
 

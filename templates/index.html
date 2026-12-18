@@ -10,7 +10,7 @@
   </section>
   <section class="home-lower-layout">
     <section class="home-status" aria-label="報工狀態"><h2>報工狀態</h2>{% for row in stats %}{% if row.filter == 'cancelled' %}<div class="stat stat-locked" role="status" aria-disabled="true"><span>{{ row.label }}</span><strong>{{ row.count }}</strong><small>僅供狀態查看</small></div>{% else %}<a class="stat button" href="{{ url_for('main.reports', status_group=row.filter) }}"><span>{{ row.label }}</span><strong>{{ row.count }}</strong></a>{% endif %}{% endfor %}</section>
-    <div class="home-support"><section class="home-backup"><h2>生產管理</h2><p>查看完成機台的噴漆入庫、需求單與配單進度。</p><div class="home-tool-actions"><a class="button primary" href="{{ url_for('main.production_management') }}">入庫機台紀錄</a><a class="button" href="{{ url_for('main.orders') }}">需求單輸入</a></div></section><section class="home-backup"><h2>資料安全</h2><p>本機 SQLite 資料庫，可建立驗證過的備份。</p><form method="post" action="{{ url_for('main.backup') }}"><button class="button">立即備份</button></form></section></div>
+    <div class="home-support"><section class="home-backup"><h2>資料安全</h2><p>本機 SQLite 資料庫，可建立驗證過的備份。</p><form method="post" action="{{ url_for('main.backup') }}"><button class="button">立即備份</button></form></section></div>
   </section>
 </div>
 {% endblock %}

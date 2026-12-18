@@ -8,7 +8,6 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from werkzeug.security import check_password_hash, generate_password_hash
 
 from .db import get_db, migrate_production_management, utc_now
 
@@ -152,33 +151,6 @@ def set_setting(key, value, operator_name="system"):
         (key, value, utc_now()),
     )
     add_audit("update_setting", "app_setting", key, {"value": value}, operator_name)
-    db.commit()
-
-
-def verify_access_password(password):
-    password_hash = get_setting("access_password_hash")
-    return bool(password_hash and password and check_password_hash(password_hash, password))
-
-
-def access_password_enabled():
-    return get_setting("access_password_enabled", "1") == "1"
-
-
-def set_access_password_enabled(enabled, operator_name="admin"):
-    set_setting("access_password_enabled", "1" if enabled else "0", operator_name)
-
-
-def change_access_password(current_password, new_password, operator_name="admin"):
-    if not verify_access_password(current_password):
-        raise ValueError("目前密碼不正確")
-    if not new_password or len(new_password) < 3:
-        raise ValueError("新密碼至少需要 3 個字元")
-    db = get_db()
-    db.execute(
-        "INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        ("access_password_hash", generate_password_hash(new_password), utc_now()),
-    )
-    add_audit("change_password", "app_setting", "access_password_hash", {"changed": True}, operator_name)
     db.commit()
 
 

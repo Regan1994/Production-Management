@@ -10,53 +10,19 @@ from flask import Blueprint, current_app, flash, jsonify, redirect, render_templ
 
 from .barcode import code128_svg
 from .db import get_db
-from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, access_password_enabled, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, change_access_password, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_center_height_machines, list_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_access_password_enabled, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line, verify_access_password
+from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_center_height_machines, list_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line
 
 bp = Blueprint("main", __name__)
 
-PROTECTED_ENDPOINTS = {
-    "main.models",
-    "main.model_update",
-    "main.model_delete",
-    "main.assembly_workers",
-    "main.assembly_worker_status",
-    "main.assembly_worker_update",
-    "main.assembly_worker_delete",
-    "main.recent_batches",
-    "main.batch_delete",
-    "main.batch_complete_for_test",
-    "main.reports",
-    "main.reports_export",
-    "main.production_management",
-    "main.orders",
-    "main.order_new",
-    "main.order_line_create",
-    "main.order_edit",
-    "main.order_update",
-    "main.order_line_update",
-    "main.order_line_delete",
-    "main.order_cancel",
-    "main.order_delete",
-    "main.order_assignment",
-    "main.order_line_assign",
-    "main.machine_assign",
-    "main.machine_unassign",
-    "main.machine_reassign",
-    "main.machine_paint_complete",
-    "main.machine_paint_complete_by_serial",
-    "main.production_machine_note",
-    "main.center_height",
-    "main.center_height_record",
-    "main.tailstock_pairing",
-    "main.tailstock_pairing_create",
-    "main.tailstock_pairing_cancel",
-    "main.quantity_update",
-    "main.settings",
-    "main.change_password",
-    "main.password_mode",
-    "main.debug_clear",
-    "main.backup",
-    "main.restore",
+WORKFLOW_ENDPOINTS = {
+    "main.assignment_home", "main.production_management", "main.completed_assignments",
+    "main.orders", "main.order_new", "main.order_create_legacy", "main.order_line_create",
+    "main.order_edit", "main.order_update", "main.order_line_update", "main.order_line_delete",
+    "main.order_cancel", "main.order_delete", "main.order_assignment", "main.order_line_assign",
+    "main.order_tailstock_pair", "main.machine_assign", "main.machine_unassign",
+    "main.machine_reassign", "main.machine_paint_complete", "main.machine_paint_complete_by_serial",
+    "main.machine_paint_complete_selected", "main.production_machine_note", "main.center_height",
+    "main.tailstock_pairing", "main.tailstock_pairing_create", "main.tailstock_pairing_cancel",
 }
 
 
@@ -65,11 +31,10 @@ def safe_next_path(value):
 
 
 @bp.before_request
-def require_admin_unlock():
-    if request.endpoint not in PROTECTED_ENDPOINTS or not access_password_enabled() or session.get("admin_unlocked"):
+def require_workflow_unlock():
+    if request.endpoint not in WORKFLOW_ENDPOINTS or session.get("workflow_unlocked"):
         return None
-    next_path = request.full_path.rstrip("?")
-    return redirect(url_for("main.unlock", next=next_path))
+    return redirect(url_for("main.workflow_unlock", next=request.full_path.rstrip("?")))
 
 
 def render_home(scan_result=None):
@@ -93,7 +58,7 @@ def render_home(scan_result=None):
 @bp.route("/", methods=["GET", "POST"])
 def index():
     if request.method == "GET":
-        session.pop("admin_unlocked", None)
+        session.pop("workflow_unlocked", None)
     return render_template("system_home.html")
 
 
@@ -112,15 +77,16 @@ def job_type_selector():
     return render_template("assembly_selector.html")
 
 
-@bp.route("/unlock", methods=["GET", "POST"])
-def unlock():
+@bp.route("/workflow/unlock", methods=["GET", "POST"])
+def workflow_unlock():
     next_path = safe_next_path(request.form.get("next") if request.method == "POST" else request.args.get("next"))
     if request.method == "POST":
-        if verify_access_password(request.form.get("password", "")):
-            session["admin_unlocked"] = True
+        password = request.form.get("password", "")
+        if password and hmac.compare_digest(password, current_app.config["WORKFLOW_ACCESS_PASSWORD"]):
+            session["workflow_unlocked"] = True
             return redirect(next_path)
         flash("密碼錯誤，請重新輸入", "error")
-    return render_template("unlock.html", next_path=next_path)
+    return render_template("workflow_unlock.html", next_path=next_path)
 
 
 @bp.route("/models", methods=["GET", "POST"])
@@ -230,7 +196,7 @@ def render_job_form(flow, model_id, serial_text="", chosen_worker=""):
     selected = next((model for model in models if str(model["id"]) == str(model_id)), None)
     serial_values = serial_text.split("\n")[:30] if serial_text else []
     serial_values.extend([""] * (30 - len(serial_values)))
-    return render_template("job_new.html", models=models, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, current_year=datetime.now().year, flow=flow, serial_values=serial_values, chosen_worker=chosen_worker)
+    return render_template("job_new.html", models=models, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, flow=flow, serial_values=serial_values, chosen_worker=chosen_worker)
 
 
 @bp.get("/jobs/tailstock")
@@ -258,7 +224,14 @@ def job_create():
             if ending_number < starting_number:
                 raise ValueError("結束流水號不得小於起始流水號")
             product_count = ending_number - starting_number + 1
-            batch_id, _ = create_batch(model_id, request.form.get("manufacturing_year"), starting_number, product_count, worker["name"], request.form.get("assembly_stage"))
+            if "year_code" in request.form:
+                year_code = request.form.get("year_code", "").strip()
+                if not year_code.isdecimal() or not 1 <= int(year_code) <= 99:
+                    raise ValueError("請輸入 1 至 99 的年號，例如 17 或 18")
+                manufacturing_year = int(year_code) + 2009
+            else:
+                manufacturing_year = request.form.get("manufacturing_year")
+            batch_id, _ = create_batch(model_id, manufacturing_year, starting_number, product_count, worker["name"], request.form.get("assembly_stage"))
         ensure_barcodes(batch_id)
         return redirect(url_for("main.print_batch", batch_id=batch_id))
     except (ValueError, KeyError) as exc:
@@ -711,32 +684,7 @@ def quantity_update(job_run_id):
 
 @bp.get("/settings")
 def settings():
-    return render_template("settings.html", password_enabled=access_password_enabled())
-
-
-@bp.post("/settings/password")
-def change_password():
-    try:
-        new_password = request.form.get("new_password", "")
-        if new_password != request.form.get("confirm_password", ""):
-            raise ValueError("兩次輸入的新密碼不一致")
-        change_access_password(request.form.get("current_password", ""), new_password)
-        flash("密碼已更新", "success")
-    except ValueError as exc:
-        flash(str(exc), "error")
-    return redirect(url_for("main.settings"))
-
-
-@bp.post("/settings/password-mode")
-def password_mode():
-    enabled = request.form.get("password_enabled") == "1"
-    set_access_password_enabled(enabled)
-    if not enabled:
-        session.pop("admin_unlocked", None)
-        flash("功能密碼已暫時停用，方便排查", "success")
-    else:
-        flash("功能密碼已重新啟用", "success")
-    return redirect(url_for("main.settings"))
+    return render_template("settings.html")
 
 
 @bp.route("/debug/clear", methods=["GET", "POST"])

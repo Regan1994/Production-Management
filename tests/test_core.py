@@ -65,13 +65,25 @@ def test_job_create_manual_selection_creates_expected_batch(client, app):
     form_text = form.get_data(as_text=True)
     assert "起始流水號" in form_text
     assert "結束流水號" in form_text
-    assert "本批台數（自動計算）" in form_text
+    assert "本批台數：" in form_text
+    assert 'name="year_code"' in form_text
+    assert 'name="manufacturing_year"' not in form_text
+    assert '<select name="assembly_stage" disabled>' in form_text
+    assert form_text.count('class="job-serial-prefix">E</span>') == 2
+    assert 'id="end-year-code" class="job-year-code"' in form_text
+    assert 'name="starting_number"' in form_text and 'name="ending_number"' in form_text
+    assert 'id="year-code" class="job-year-code-input" type="text" inputmode="numeric"' in form_text
+    assert 'id="starting-number" type="text" inputmode="numeric"' in form_text
+    assert 'id="ending-number" type="text" inputmode="numeric"' in form_text
+    assert form_text.count('placeholder="流水號"') == 2
+    assert 'name="starting_number" value="1"' not in form_text
+    assert 'name="ending_number" value="1"' not in form_text
     assert "HR-255 — 製號字首：E" in form_text
     for removed in ("工單號", "產品批號", "製程", "計畫數量", "機台數字"):
         assert removed not in form_text
     response = client.post("/jobs", data={
         "model_id": str(model_id),
-        "manufacturing_year": "2026",
+        "year_code": "17",
         "starting_number": "10",
         "ending_number": "19",
         "operator_name": "operator",
@@ -81,6 +93,26 @@ def test_job_create_manual_selection_creates_expected_batch(client, app):
         jobs = get_db().execute("SELECT product_serial,machine_id,machine_no_snapshot,planned_qty,manufacturing_year FROM job_run ORDER BY id").fetchall()
         assert [row["product_serial"] for row in jobs] == [f"E17-{i}" for i in range(10, 20)]
         assert all(row["machine_id"] is None and row["machine_no_snapshot"] is None and row["planned_qty"] is None and row["manufacturing_year"] == 2026 for row in jobs)
+
+
+def test_year_code_is_entered_manually_for_parallel_production_years(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        create_assembly_worker("operator")
+    for code in ("17", "18"):
+        response = client.post("/jobs", data={
+            "model_id": str(model_id), "year_code": code,
+            "starting_number": "1", "ending_number": "1", "operator_name": "operator",
+        })
+        assert response.status_code == 302
+    with app.app_context():
+        serials = [row[0] for row in get_db().execute("SELECT product_serial FROM job_run ORDER BY product_serial")]
+        assert serials == ["E17-01", "E18-01"]
+    invalid = client.post("/jobs", data={
+        "model_id": str(model_id), "year_code": "", "starting_number": "2",
+        "ending_number": "2", "operator_name": "operator",
+    }, follow_redirects=True)
+    assert "請輸入 1 至 99 的年號" in invalid.get_data(as_text=True)
 
 
 def test_job_create_rejects_an_ending_number_before_the_start(client, app):
@@ -569,7 +601,7 @@ def test_machine_master_is_not_part_of_new_product_flow(client, app):
 
     form = client.get(f"/jobs/new?model_id={model_id}")
     assert form.status_code == 200
-    assert "不需要先建立機台主檔" in form.get_data(as_text=True)
+    assert "機台主檔" not in form.get_data(as_text=True)
 
     legacy_link = client.get("/machines")
     assert legacy_link.status_code == 302
@@ -585,53 +617,43 @@ def test_settings_hide_legacy_machine_semantics(client):
     assert "安全還原" in text
 
 
-def test_protected_modules_require_password_and_unlock(client, app):
-    locked = app.test_client()
-    response = locked.get("/reports")
-    assert response.status_code == 302
-    assert response.headers["Location"] == "/unlock?next=/reports"
-    assert locked.get("/jobs/new").status_code == 200
-    assert locked.get("/scan").status_code == 200
+def test_old_admin_password_is_removed(app):
+    visitor = app.test_client()
+    assert visitor.get("/reports").status_code == 200
+    assert visitor.get("/settings").status_code == 200
+    assert visitor.get("/unlock").status_code == 404
+    assert "更改管理密碼" not in visitor.get("/settings").get_data(as_text=True)
+    with app.app_context():
+        assert get_db().execute("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'access_password_%'").fetchone()[0] == 0
 
-    wrong = locked.post("/unlock", data={"password": "wrong", "next": "/reports"})
+
+def test_assignment_and_center_height_require_separate_password(app):
+    locked = app.test_client()
+    assert locked.get("/assembly").status_code == 200
+    for path in ("/assignment", "/orders", "/production-management", "/center-height"):
+        response = locked.get(path)
+        assert response.status_code == 302
+        assert response.headers["Location"].startswith("/workflow/unlock?next=")
+    assert locked.post("/center-height", data={"product_serial": "A17-01", "center_height": "190"}).status_code == 302
+    wrong = locked.post("/workflow/unlock", data={"password": "wrong", "next": "/assignment"})
     assert wrong.status_code == 200
     assert "密碼錯誤" in wrong.get_data(as_text=True)
-
-    unlocked = locked.post("/unlock", data={"password": "TJR", "next": "/reports"})
-    assert unlocked.status_code == 302
-    assert unlocked.headers["Location"].endswith("/reports")
-    assert locked.get("/reports").status_code == 200
+    assert locked.get("/assignment").status_code == 302
+    unlocked = locked.post("/workflow/unlock", data={"password": "12345", "next": "/assignment"})
+    assert unlocked.headers["Location"] == "/assignment"
+    assert locked.get("/assignment").status_code == 200
+    assert locked.get("/center-height").status_code == 200
     locked.get("/")
-    assert locked.get("/reports").status_code == 302
+    assert locked.get("/assignment").status_code == 302
 
 
-def test_settings_can_change_access_password(app):
-    locked = app.test_client()
-    assert locked.post("/unlock", data={"password": "TJR", "next": "/settings"}).status_code == 302
-    changed = locked.post(
-        "/settings/password",
-        data={"current_password": "TJR", "new_password": "NEWPASS", "confirm_password": "NEWPASS"},
-    )
-    assert changed.status_code == 302
+def test_all_assignment_and_center_height_routes_are_password_protected(app):
+    from app.routes import WORKFLOW_ENDPOINTS
 
-    fresh = app.test_client()
-    old_password = fresh.post("/unlock", data={"password": "TJR", "next": "/settings"})
-    assert old_password.status_code == 200
-    new_password = fresh.post("/unlock", data={"password": "NEWPASS", "next": "/settings"})
-    assert new_password.status_code == 302
-    assert new_password.headers["Location"].endswith("/settings")
-
-
-def test_settings_can_temporarily_disable_access_password(app):
-    client = app.test_client()
-    assert client.post("/unlock", data={"password": "TJR", "next": "/settings"}).status_code == 302
-    disabled = client.post("/settings/password-mode", data={})
-    assert disabled.status_code == 302
-
-    fresh = app.test_client()
-    assert fresh.get("/reports").status_code == 200
-    assert fresh.post("/settings/password-mode", data={"password_enabled": "1"}).status_code == 302
-    assert fresh.get("/reports").status_code == 302
+    protected_prefixes = ("/assignment", "/orders", "/production-management", "/center-height", "/tailstock-pairing", "/completed-assignments")
+    for rule in app.url_map.iter_rules():
+        if rule.rule.startswith(protected_prefixes):
+            assert rule.endpoint in WORKFLOW_ENDPOINTS, rule.rule
 
 
 def test_scan_has_independent_page(client, app):
@@ -1004,7 +1026,7 @@ def test_center_height_tailstock_pairing_uses_prefixes_and_allows_cross_model_ma
         assert recommendations[0]["candidates"][0]["product_serial"] == "T17-01"
         client = app.test_client()
         with client.session_transaction() as session:
-            session["admin_unlocked"] = True
+            session["workflow_unlocked"] = True
         page = client.get(f"/orders/{order_id}/assignment").get_data(as_text=True)
         assert "尾座推薦" in page
         assert "建議尾座" in page and "T17-01" in page
@@ -1079,8 +1101,6 @@ def test_dashboard_status_cards_and_report_duration(client, app):
     assert 'href="/scan"' in home_text and "報工掃描" in home_text
     assert "未完成" in home_text
     assert "已完成" in home_text
-    with client.session_transaction() as session:
-        session["admin_unlocked"] = True
     incomplete = client.get("/reports?status_group=incomplete")
     assert incomplete.status_code == 200
     assert "E17-01" in incomplete.get_data(as_text=True)
@@ -1114,6 +1134,8 @@ def test_assembly_flow_selectors_and_model_groups(client, app):
     home = client.get("/assembly").get_data(as_text=True)
     assert 'href="/jobs/type"' in home
     assert "報工掃描" in home and "報表匯出" in home
+    assert "生產管理" not in home and 'href="/production-management"' not in home
+    assert "資料安全" in home
     first = client.get("/jobs/type").get_data(as_text=True)
     assert 'href="/jobs/new?flow=standard"' in first
     assert 'href="/jobs/tailstock"' in first
@@ -1199,8 +1221,11 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'class="brand" href="/assignment"' in assignment_page
     assembly_page = client.get("/assembly").get_data(as_text=True)
     assert 'class="brand" href="/assembly"' in assembly_page
-    assert '<body class="assembly-theme">' in assembly_page
+    assert '<body class="assembly-theme assembly-home">' in assembly_page
+    assert 'class="assembly-version"' in assembly_page
+    assert 'Update1-adjust-1218' in assembly_page
     assert '<body class="assembly-theme">' not in assignment_page
+    assert 'Update1-adjust-1218' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page
 
 
@@ -1343,7 +1368,7 @@ def test_debug_clear_selected_data_has_recoverable_backup(client, app):
         db = get_db()
         for table in ("production_batch", "job_run", "barcode_record", "scan_event", "assembly_worker", "model_master", "machine_master"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM app_settings").fetchone()[0] == 4
+        assert db.execute("SELECT COUNT(*) FROM app_settings").fetchone()[0] == 2
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         log = db.execute("SELECT details FROM audit_log WHERE action='debug_clear'").fetchone()
         assert log is not None

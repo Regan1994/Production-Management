@@ -4,6 +4,7 @@
 <h1>建立{{ 'TTJ 系列尾座' if flow == 'ttj' else 'R 系列尾座' if flow == 'r' else '產品' }}報工批次</h1>
 <form method="post" action="{{ url_for('main.job_create') }}" class="panel form-wide">
   <input type="hidden" name="flow" value="{{ flow }}">
+  <p class="job-form-guide">{% if flow == 'ttj' %}選機型、填實際領到的製號、選組裝人員，即可建立報工。{% else %}選機型、填這批的起始與結束流水號、選組裝人員，即可建立報工。{% endif %}</p>
   <label>機型
     <select name="model_id" required onchange="location='{{ url_for('main.job_new', flow=flow) }}&model_id='+this.value">
       <option value="">請選擇</option>
@@ -12,8 +13,6 @@
   </label>
   {% if flow == 'ttj' %}
   <p class="muted">請輸入已噴漆、已領料準備組裝的本體製號。製號沿用本體打上的完整製號，不依流水號推算。</p>
-  {% else %}
-  <p class="muted">製號格式：機型製號字首 + 年號（製作年份 − 2009）+ 流水號，例如 AR-170 在 2026 年製作，製號為 B17-10。本流程不需要先建立機台主檔。</p>
   {% endif %}
   {% if flow != 'ttj' %}
   <label>組裝階段
@@ -27,14 +26,17 @@
       <option value="">不適用（標準四軸）</option>
       {% endif %}
     </select>
-    {% if is_five_axis %}<span class="muted">五軸機型需為每個階段各建立一個批次。</span>{% else %}<span class="muted">標準四軸不分組裝階段。</span>{% endif %}
+    <span class="muted">{% if is_five_axis %}五軸機型需為每個階段各建立一個批次。{% else %}標準四軸不分組裝階段。{% endif %}</span>
   </label>
-  <div class="grid three">
-    <label>製作年份<input type="number" name="manufacturing_year" min="2010" max="2108" value="{{ current_year }}" required></label>
-    <label>起始流水號<input id="starting-number" type="number" name="starting_number" min="1" value="1" required></label>
-    <label>結束流水號<input id="ending-number" type="number" name="ending_number" min="1" value="1" required></label>
-    <label>本批台數（自動計算）<input id="product-count" type="text" value="1 台" readonly aria-live="polite"></label>
+  {% endif %}
+  {% if flow != 'ttj' %}
+  {% if selected_model_record %}
+  <div class="job-number-fields">
+    <div><label for="starting-number">起始流水號</label><div class="job-serial-parts"><span class="job-serial-prefix">{{ selected_model_record.serial_prefix }}</span><input id="year-code" class="job-year-code-input" type="text" inputmode="numeric" pattern="[0-9]{1,2}" maxlength="2" name="year_code" required placeholder="年號" aria-label="年號，例如 17 或 18"><span aria-hidden="true">-</span><input id="starting-number" type="text" inputmode="numeric" pattern="[0-9]+" name="starting_number" required placeholder="流水號" aria-label="起始流水號"></div></div>
+    <div><label for="ending-number">結束流水號</label><div class="job-serial-parts"><span class="job-serial-prefix">{{ selected_model_record.serial_prefix }}</span><output id="end-year-code" class="job-year-code" aria-label="同一年號"></output><span aria-hidden="true">-</span><input id="ending-number" type="text" inputmode="numeric" pattern="[0-9]+" name="ending_number" required placeholder="流水號" aria-label="結束流水號"></div></div>
+    <p class="job-count" aria-live="polite">本批台數：<strong id="product-count">填寫後自動計算</strong></p>
   </div>
+  {% else %}<p class="muted">請先選擇機型，畫面會顯示這批的製號格式。</p>{% endif %}
   {% else %}
   <div class="serial-entry">
     <div class="serial-entry-heading"><strong>本批完整製號（最多 30 台）</strong><span id="serial-count" class="muted" aria-live="polite">目前 0 台</span></div>
@@ -68,17 +70,30 @@
     const start = document.getElementById('starting-number');
     const end = document.getElementById('ending-number');
     const count = document.getElementById('product-count');
+    if (!start || !end || !count) return;
+    const year = document.getElementById('year-code');
+    const endYear = document.getElementById('end-year-code');
+    const updateYear = () => {
+      const marker = Number.parseInt(year.value, 10);
+      endYear.textContent = Number.isInteger(marker) && marker >= 1 && marker <= 99 ? String(marker).padStart(2, '0') : '';
+    };
     const updateCount = () => {
+      if (!start.value.trim() || !end.value.trim()) {
+        count.textContent = '填寫後自動計算';
+        return;
+      }
       const startValue = Number.parseInt(start.value, 10);
       const endValue = Number.parseInt(end.value, 10);
       if (!Number.isInteger(startValue) || !Number.isInteger(endValue) || startValue < 1 || endValue < startValue) {
-        count.value = '請輸入有效範圍';
+        count.textContent = '請輸入有效範圍';
         return;
       }
-      count.value = `${endValue - startValue + 1} 台`;
+      count.textContent = `${endValue - startValue + 1} 台`;
     };
     start.addEventListener('input', updateCount);
     end.addEventListener('input', updateCount);
+    year.addEventListener('input', updateYear);
+    updateYear();
     updateCount();
   })();
 </script>

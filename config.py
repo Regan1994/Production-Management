@@ -16,8 +16,10 @@ BACKUP_DIR = INSTANCE_DIR / "backups"
 
 
 class Config:
+    # 更新發行版次時同步修改；格式為分支名稱（省略 Assembly- 前綴）+ MMDD。
+    APP_VERSION = "Update1-adjust-1218"
+    WORKFLOW_ACCESS_PASSWORD = os.environ.get("ASSEMBLY_ASSIGNMENT_WORKFLOW_PASSWORD", "12345")
     SECRET_KEY = os.environ.get("ASSEMBLY_ASSIGNMENT_SECRET_KEY") or os.environ.get("INTJR_SECRET_KEY", "intjr-local-development-key")
-    INITIAL_ACCESS_PASSWORD = "TJR"
     DATABASE = str(DATABASE_PATH)
     BACKUP_DIRECTORY = str(BACKUP_DIR)
     # Accept connections from trusted computers on the local network.
