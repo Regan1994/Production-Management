@@ -1900,9 +1900,8 @@ def apply_pause_scan(db, jobs, kind, scanner_id, scanned_at, operator_name):
         db.executemany("UPDATE job_pause SET resumed_at=? WHERE job_run_id=? AND resumed_at IS NULL",
                        [(scanned_at, job_id) for job_id in open_ids])
         return "success", f"已恢復 {len(open_ids)} 筆報工"
-    if open_ids and kind == "FINISH" and not any(job["status"] == "created" for job in jobs):
-        db.executemany("UPDATE job_pause SET resumed_at=? WHERE job_run_id=? AND resumed_at IS NULL",
-                       [(scanned_at, job_id) for job_id in open_ids])
+    if open_ids and kind == "FINISH":
+        return "invalid", "報工已暫停，請先掃描開始條碼恢復後再結束"
     return None
 
 

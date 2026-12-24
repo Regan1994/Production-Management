@@ -3,7 +3,7 @@
 <h1>報工掃描</h1>
 <section class="panel scan-panel">
   <p><a class="button" href="{{ url_for('main.pause_barcode') }}">列印暫停條碼</a></p>
-  <p class="muted">暫停時先掃暫停條碼，再於 30 秒內掃原本的開始或結束條碼。恢復時直接掃開始條碼，完成時直接掃結束條碼。</p>
+  <p class="muted">暫停時先掃暫停條碼，再於 30 秒內掃原本的開始或結束條碼。暫停中須先掃開始條碼恢復，才能掃結束條碼。</p>
   <p class="muted">USB HID 掃描器送出 Enter 後會自動送出；游標會維持在輸入框。可貼上 payload 進行測試。</p>
   <form method="post" id="scan-form">
     <label>條碼輸入<input id="payload" name="payload" autofocus autocomplete="off" placeholder="等待掃描…"></label>

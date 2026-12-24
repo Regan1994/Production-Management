@@ -37,6 +37,8 @@ def test_pause_resume_finish(app, monkeypatch, mode):
         assert scan(PAUSE_BARCODE)["result"] == "success"
         assert scan(codes["START"])["result"] == "success"
         clock[0] += timedelta(minutes=15)
+        assert scan(codes["FINISH"])["result"] == "invalid"
+        assert scan(codes["START"])["result"] == "success"
         assert scan(codes["FINISH"])["result"] == "success"
         row = query_report({})[0]
         assert report_status(row) == "已完成"
@@ -64,18 +66,21 @@ def test_pause_scanner_isolation_and_timeout(app, client, monkeypatch):
         assert query_report({})[0]["status"] == "started"
         assert scan(PAUSE_BARCODE, scanner_id="A")["result"] == "success"
         assert scan(codes["START"], scanner_id="A")["result"] == "success"
+        assert scan(codes["START"], scanner_id="A")["result"] == "success"
         clock[0] += timedelta(minutes=10)
         assert scan(codes["FINISH"], scanner_id="A")["result"] == "success"
-        assert job_duration(query_report({})[0]) == "00:00:31"
+        assert job_duration(query_report({})[0]) == "00:10:31"
     assert b"<svg" in client.get("/scan/pause-barcode").data
 
 
-def test_finish_while_paused_closes_interval(app, monkeypatch):
+@pytest.mark.parametrize("mode", ["batch", "job_run"])
+def test_finish_while_paused_requires_resume(app, monkeypatch, mode):
     import app.services as services
 
     clock = [datetime(2027, 1, 4, 2, 0, tzinfo=timezone.utc)]
     monkeypatch.setattr(services, "utc_now", lambda: clock[0].isoformat(timespec="seconds"))
     with app.app_context():
+        services.set_setting("batch_scan_mode", mode, "test")
         model = create_model("HR-255")
         batch, _ = create_batch(model, 2026, 1, 1, "operator")
         ensure_barcodes(batch)
@@ -85,10 +90,17 @@ def test_finish_while_paused_closes_interval(app, monkeypatch):
         assert scan(codes["START"])["result"] == "success"
         clock[0] += timedelta(minutes=30)
         scan(PAUSE_BARCODE)
+        scan(codes["START"])
         scan(codes["FINISH"])
         clock[0] += timedelta(hours=3)
+        result = scan(codes["FINISH"])
+        assert result["result"] == "invalid" and "先掃描開始" in result["message"]
+        row = query_report({})[0]
+        assert report_status(row) == "已暫停" and row["finished_at"] is None
+        assert scan(codes["START"])["result"] == "success"
+        clock[0] += timedelta(minutes=15)
         assert scan(codes["FINISH"])["result"] == "success"
-        assert job_duration(query_report({})[0]) == "00:30:00"
+        assert job_duration(query_report({})[0]) == "00:45:00"
 
 
 def test_report_separates_paused_and_product_groups(app, client):
@@ -106,6 +118,7 @@ def test_report_separates_paused_and_product_groups(app, client):
         assert len(rows) == 2
         summary = summarize_report_by_operator(rows)[0]
         assert summary["paused"] == 2 and summary["started"] == 0
+        scan(codes["START"])
         scan(codes["FINISH"])
         create_batch(model, 2026, 3, 1, "operator")
         assert not query_report({"status_group": "paused"})
