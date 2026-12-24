@@ -7,34 +7,44 @@
     <label>日期迄<input type="date" name="date_to" value="{{ filters.get('date_to','') }}"></label>
     <label>機型名稱<input name="model_name" value="{{ filters.get('model_name','') }}"></label>
     <label>產品製號<input name="machine_no" value="{{ filters.get('machine_no','') }}"></label>
-    <label>狀態群組<select name="status_group"><option value="">全部</option><option value="incomplete" {% if filters.get('status_group') == 'incomplete' %}selected{% endif %}>未完成</option><option value="finished" {% if filters.get('status_group') == 'finished' %}selected{% endif %}>已完成</option><option value="cancelled" {% if filters.get('status_group') == 'cancelled' %}selected{% endif %}>已取消</option></select></label>
+    <label>狀態群組<select name="status_group"><option value="">全部</option><option value="incomplete" {% if filters.get('status_group') == 'incomplete' %}selected{% endif %}>未完成</option><option value="paused" {% if filters.get('status_group') == 'paused' %}selected{% endif %}>暫停</option><option value="finished" {% if filters.get('status_group') == 'finished' %}selected{% endif %}>已完成</option><option value="cancelled" {% if filters.get('status_group') == 'cancelled' %}selected{% endif %}>已取消</option></select></label>
     <label>組裝人員<select name="operator_name"><option value="">全部</option>{% for name in operators %}<option value="{{ name }}" {% if filters.get('operator_name','') == name %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
     <button class="button">查詢</button>
   </form>
-  <form method="post" action="{{ url_for('main.reports_export') }}" class="export-form">{% for key,value in filters.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}<button class="button primary">匯出 Excel</button></form>
+  <form method="post" action="{{ url_for('main.reports_export') }}" class="export-form">{% for key,value in filters.items() if key not in ['detail_tab', 'page'] %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}<input type="hidden" name="detail_tab" value="{{ detail_tab }}"><button class="button primary">匯出目前分類 Excel</button></form>
 </section>
 <section class="panel table-wrap">
   <h2>組裝人員統計</h2>
   <p class="muted">依目前篩選條件統計；已取消項目不計入組裝數量與完成率。</p>
   <table>
-    <tr><th>組裝人員</th><th>組裝數量</th><th>已完成</th><th>進行中</th><th>未開始</th><th>已取消</th><th>完成率</th></tr>
+    <tr><th>組裝人員</th><th>組裝數量</th><th>已完成</th><th>進行中</th><th>暫停</th><th>未開始</th><th>已取消</th><th>完成率</th></tr>
     {% for summary in summaries %}
-    <tr><td>{{ summary.operator_name }}</td><td><strong>{{ summary.assembly_quantity }}</strong></td><td>{{ summary.finished }}</td><td>{{ summary.started }}</td><td>{{ summary.created }}</td><td>{{ summary.cancelled }}</td><td>{{ '%.1f'|format(summary.completion_rate) }}%</td></tr>
+    <tr><td>{{ summary.operator_name }}</td><td><strong>{{ summary.assembly_quantity }}</strong></td><td>{{ summary.finished }}</td><td>{{ summary.started }}</td><td>{{ summary.paused }}</td><td>{{ summary.created }}</td><td>{{ summary.cancelled }}</td><td>{{ '%.1f'|format(summary.completion_rate) }}%</td></tr>
     {% else %}
-    <tr><td colspan="7">無資料</td></tr>
+    <tr><td colspan="8">無資料</td></tr>
     {% endfor %}
   </table>
 </section>
 <section class="panel table-wrap">
   <h2>產品明細</h2>
-  <p>共 {{ rows|length }} 筆產品</p>
+  <nav aria-label="產品明細分類" class="row">
+    {% for tab in tabs %}
+    <a class="button {% if detail_tab == tab.key %}primary{% endif %}" href="{{ tab.url }}" {% if detail_tab == tab.key %}aria-current="page"{% endif %}>{{ tab.title }}（{{ tab.count }}）</a>
+    {% endfor %}
+  </nav>
+  <p>共 {{ detail_total }} 筆產品，每頁 25 筆</p>
   <table>
     <tr><th>機型</th><th>產品製號</th><th>組裝階段</th><th>製作年份</th><th>狀態</th><th>開始時間</th><th>完成時間</th><th>運作時長</th><th>組裝人員</th></tr>
-    {% for row in rows %}
-    <tr><td>{{ row.model_name_snapshot }}</td><td>{{ row.product_serial or row.machine_no_snapshot }}</td><td>{{ assembly_stage_label(row.assembly_stage) }}</td><td>{{ row.manufacturing_year or '-' }}</td><td>{{ status_label(row.status) }}</td><td>{{ format_datetime(row.started_at) }}</td><td>{{ format_datetime(row.finished_at) }}</td><td>{{ format_duration(row.started_at, row.finished_at, row.status) }}</td><td>{{ row.operator_name }}</td></tr>
+    {% for row in detail_rows %}
+    <tr><td>{{ row.model_name_snapshot }}</td><td>{{ row.product_serial or row.machine_no_snapshot }}</td><td>{{ assembly_stage_label(row.assembly_stage) }}</td><td>{{ row.manufacturing_year or '-' }}</td><td>{{ report_status(row) }}</td><td>{{ format_datetime(row.started_at) }}</td><td>{{ format_datetime(row.finished_at) }}</td><td>{{ job_duration(row) }}</td><td>{{ row.operator_name }}</td></tr>
     {% else %}
     <tr><td colspan="9">無資料</td></tr>
     {% endfor %}
   </table>
+  <nav aria-label="產品明細翻頁" class="row">
+    {% if previous_url %}<a class="button" href="{{ previous_url }}">上一頁</a>{% endif %}
+    <span>第 {{ page }} / {{ page_count }} 頁</span>
+    {% if next_url %}<a class="button" href="{{ next_url }}">下一頁</a>{% endif %}
+  </nav>
 </section>
 {% endblock %}

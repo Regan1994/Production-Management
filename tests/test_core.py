@@ -762,7 +762,7 @@ def test_report_filter_print_and_export_use_product_serial(client, app, tmp_path
         assert workbook.sheetnames == ["明細", "員工統計"]
         assert [cell.value for cell in workbook["明細"][1]] == ["機型", "製號", "組裝階段", "狀態", "開始時間", "結束時間", "時長", "組裝人員"]
         assert workbook["明細"]["B2"].value in {"E17-10", "E17-11"}
-        assert [cell.value for cell in workbook["員工統計"][1]] == ["組裝人員", "組裝數量", "已完成", "進行中", "未開始", "已取消", "完成率"]
+        assert [cell.value for cell in workbook["員工統計"][1]] == ["組裝人員", "組裝數量", "已完成", "進行中", "暫停", "未開始", "已取消", "完成率"]
         assert workbook["員工統計"]["A2"].value == "operator"
         assert workbook["員工統計"]["B2"].value == 2
 
@@ -1016,7 +1016,7 @@ def test_v3_migration_preserves_legacy_job_and_foreign_keys(tmp_path):
         assert get_db().execute("PRAGMA foreign_key_check").fetchall() == []
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_id") == 0
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_no_snapshot") == 0
-        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 16
+        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 17
 
 
 def test_center_height_tailstock_pairing_uses_prefixes_and_allows_cross_model_matches(app):
@@ -1247,7 +1247,7 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'class="brand" href="/assembly"' in assembly_page
     assert '<body class="assembly-theme assembly-home">' in assembly_page
     assert 'class="assembly-version"' in assembly_page
-    assert 'Update6-TotalHours-1224' in assembly_page
+    assert 'Update8-ReportPages-1224' in assembly_page
     assert '<body class="assembly-theme">' not in assignment_page
     assert 'Update6-TotalHours-1224' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page
@@ -1315,8 +1315,8 @@ def test_report_summarizes_quantities_by_operator_and_respects_filters(client, a
 
         summaries = summarize_report_by_operator(query_report({}))
         assert summaries == [
-            {"operator_name": "王小明", "assembly_quantity": 3, "finished": 2, "started": 1, "created": 0, "cancelled": 0, "completion_rate": 66.7},
-            {"operator_name": "李小華", "assembly_quantity": 1, "finished": 0, "started": 0, "created": 1, "cancelled": 1, "completion_rate": 0.0},
+            {"operator_name": "王小明", "assembly_quantity": 3, "finished": 2, "started": 1, "paused": 0, "created": 0, "cancelled": 0, "completion_rate": 66.7},
+            {"operator_name": "李小華", "assembly_quantity": 1, "finished": 0, "started": 0, "paused": 0, "created": 1, "cancelled": 1, "completion_rate": 0.0},
         ]
 
     page = client.get("/reports").get_data(as_text=True)

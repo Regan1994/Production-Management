@@ -1,0 +1,26 @@
+{% extends 'base.html' %}
+{% block head %}
+<style>
+  .pause-label { width: 60mm; height: 60mm; box-sizing: border-box; padding: 4mm; border: 1px solid #829ab1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4mm; background: white; color: black; }
+  .pause-label svg { width: 100%; height: 18mm; }
+  .pause-label h2 { margin: 0; }
+  @media print {
+    @page { size: 60mm 60mm; margin: 0; }
+    header, nav, .pause-tools, footer { display: none !important; }
+    body, main, .container { margin: 0 !important; padding: 0 !important; max-width: none !important; }
+    .pause-label { border: 0; }
+  }
+</style>
+{% endblock %}
+{% block content %}
+<section class="pause-tools">
+  <h1>暫停條碼</h1>
+  <p>先掃暫停，再於 30 秒內掃原本的開始或結束條碼。恢復時直接掃開始條碼。</p>
+  <button class="button primary" onclick="window.print()">列印暫停條碼</button>
+</section>
+<article class="pause-label">
+  <h2>暫停</h2>
+  {{ code128_svg(barcode)|safe }}
+  <small>PAUSE</small>
+</article>
+{% endblock %}

@@ -85,18 +85,29 @@ def assembly_stage_label(stage):
     return ASSEMBLY_STAGE_LABELS.get((stage or "").strip(), "—")
 
 
-def format_duration(started_at, finished_at, status=None):
+def format_duration(started_at, finished_at, status=None, pauses=()):
     if not started_at:
         return "-"
     if not finished_at and status != "started":
         return "-"
     try:
-        seconds = work_seconds(started_at, finished_at or datetime.now(timezone.utc))
+        seconds = work_seconds(started_at, finished_at or datetime.now(timezone.utc), pauses)
     except (TypeError, ValueError, OverflowError):
         return "-"
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def job_duration(row):
+    pauses = get_db().execute(
+        "SELECT paused_at,resumed_at FROM job_pause WHERE job_run_id=?", (row["job_run_id"],)
+    ).fetchall()
+    return format_duration(row["started_at"], row["finished_at"], row["status"], pauses)
+
+
+def report_status(row):
+    return "已暫停" if row["status"] == "started" and row["is_paused"] else status_label(row["status"])
 
 
 def format_datetime(value):
@@ -326,14 +337,26 @@ def pairing_role_for_model(model_name):
 
 def create_model(model_name, model_code=None, description="", operator_name="system", serial_prefix=None, pairing_role="none", pairing_group=""):
     model_name = validate_text(model_name, "機型名稱")
-    if get_db().execute("SELECT 1 FROM model_master WHERE model_name=? COLLATE NOCASE", (model_name,)).fetchone():
-        raise ValueError("機型名稱已存在")
-    model_code = validate_code(model_name, "機型名稱") if model_code is None else validate_code(model_code, "機型代碼")
+    db = get_db()
+    existing = db.execute("SELECT model_name,is_active FROM model_master WHERE model_name=? COLLATE NOCASE", (model_name,)).fetchone()
+    if existing:
+        state = "啟用" if existing["is_active"] else "停用"
+        raise ValueError(f"機型名稱已存在：{existing['model_name']}（{state}），請在現有機型中查看或更新")
+    if model_code is None:
+        # A renamed legacy model can retain its original code. Keep that code
+        # intact and allocate a distinct internal code for the new model.
+        base_code = validate_code(model_name, "機型名稱")
+        model_code = base_code
+        suffix = 2
+        while db.execute("SELECT 1 FROM model_master WHERE model_code=? COLLATE NOCASE", (model_code,)).fetchone():
+            model_code = f"{base_code}~{suffix}"
+            suffix += 1
+    else:
+        model_code = validate_code(model_code, "機型代碼")
     serial_prefix = serial_prefix or infer_serial_prefix(model_name, model_code)
     serial_prefix = normalize_serial_prefix(serial_prefix) if serial_prefix else ""
     pairing_role = normalize_pairing_role(pairing_role)
     pairing_group = normalize_pairing_group(pairing_role, pairing_group)
-    db = get_db()
     now = utc_now()
     try:
         cur = db.execute(
@@ -1851,10 +1874,56 @@ def complete_batch_for_test(batch_id, operator_name="測試略過條碼"):
     return len(jobs)
 
 
-def scan(payload, operator_name="scanner"):
+PAUSE_BARCODE = "I0PAUSE"
+PAUSE_ARM_SECONDS = 30
+
+
+def apply_pause_scan(db, jobs, kind, scanner_id, scanned_at, operator_name):
+    """Handle an armed pause or resume. Return None for a normal scan."""
+    pending = db.execute("SELECT armed_at FROM scan_pause_pending WHERE scanner_id=?", (scanner_id,)).fetchone()
+    if pending:
+        db.execute("DELETE FROM scan_pause_pending WHERE scanner_id=?", (scanner_id,))
+        age = (datetime.fromisoformat(scanned_at) - datetime.fromisoformat(pending["armed_at"])).total_seconds()
+        if 0 <= age <= PAUSE_ARM_SECONDS:
+            if not all(job["status"] == "started" for job in jobs):
+                return "invalid", "只有進行中的報工可以暫停"
+            ids = [job["job_run_id"] for job in jobs]
+            if any(db.execute("SELECT 1 FROM job_pause WHERE job_run_id=? AND resumed_at IS NULL", (job_id,)).fetchone() for job_id in ids):
+                return "duplicate", "此報工已暫停"
+            db.executemany("INSERT INTO job_pause(job_run_id,paused_at,operator_name) VALUES(?,?,?)",
+                           [(job_id, scanned_at, operator_name) for job_id in ids])
+            return "success", f"已暫停 {len(ids)} 筆報工"
+        return "invalid", "暫停操作已逾時，請重新掃描暫停條碼"
+    open_ids = [job["job_run_id"] for job in jobs if job["status"] == "started" and
+                db.execute("SELECT 1 FROM job_pause WHERE job_run_id=? AND resumed_at IS NULL", (job["job_run_id"],)).fetchone()]
+    if open_ids and kind == "START":
+        db.executemany("UPDATE job_pause SET resumed_at=? WHERE job_run_id=? AND resumed_at IS NULL",
+                       [(scanned_at, job_id) for job_id in open_ids])
+        return "success", f"已恢復 {len(open_ids)} 筆報工"
+    if open_ids and kind == "FINISH" and not any(job["status"] == "created" for job in jobs):
+        db.executemany("UPDATE job_pause SET resumed_at=? WHERE job_run_id=? AND resumed_at IS NULL",
+                       [(scanned_at, job_id) for job_id in open_ids])
+    return None
+
+
+def scan(payload, operator_name="scanner", scanner_id=None):
     db = get_db()
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    scanner_id = scanner_id or operator_name
     event_id = new_id()
     scanned_at = utc_now()
+    if (payload or "").strip() == PAUSE_BARCODE:
+        pending = db.execute("SELECT armed_at FROM scan_pause_pending WHERE scanner_id=?", (scanner_id,)).fetchone()
+        if pending and 0 <= (datetime.fromisoformat(scanned_at) - datetime.fromisoformat(pending["armed_at"])).total_seconds() <= PAUSE_ARM_SECONDS:
+            result, message = "duplicate", "已選擇暫停，請掃描原本的開始或結束條碼"
+        else:
+            db.execute("INSERT OR REPLACE INTO scan_pause_pending(scanner_id,armed_at) VALUES(?,?)", (scanner_id, scanned_at))
+            result, message = "success", f"請在 {PAUSE_ARM_SECONDS} 秒內掃描原本的開始或結束條碼以暫停"
+        db.execute("INSERT INTO scan_event(event_id,payload,barcode_type,result,message,scanned_at,operator_name) VALUES(?,?,?,?,?,?,?)",
+                   (event_id, payload, "PAUSE", result, message, scanned_at, operator_name))
+        db.commit()
+        return {"event_id": event_id, "result": result, "message": message, "scanned_at": scanned_at}
     try:
         parsed = parse_payload(payload)
         kind = parsed["type"]
@@ -1868,7 +1937,10 @@ def scan(payload, operator_name="scanner"):
             jobs = db.execute("SELECT * FROM job_run WHERE batch_id=? ORDER BY id", (batch_id,)).fetchall()
             if not jobs:
                 raise ValueError("找不到相符的報工批次")
-            if kind == "START":
+            pause_result = apply_pause_scan(db, jobs, kind, scanner_id, scanned_at, operator_name)
+            if pause_result:
+                result, message = pause_result
+            elif kind == "START":
                 pending = [job for job in jobs if job["status"] == "created"]
                 if pending:
                     db.executemany("UPDATE job_run SET status='started',started_at=?,updated_at=? WHERE job_run_id=?", [(scanned_at, scanned_at, job["job_run_id"]) for job in pending])
@@ -1890,7 +1962,7 @@ def scan(payload, operator_name="scanner"):
                 else:
                     result, message = "invalid", "此批次已取消或沒有可完成的產品"
             db.execute("INSERT INTO scan_event(event_id,payload,barcode_type,job_run_id,result,message,scanned_at,operator_name) VALUES(?,?,?,?,?,?,?,?)", (event_id, payload, kind, None, result, message, scanned_at, operator_name))
-            if result == "success" and kind == "FINISH":
+            if result == "success" and kind == "FINISH" and not pause_result:
                 sync_production_management()
                 if candidates[0]["selection_mode"] == "serial_list":
                     confirm_prepainted_batch(batch_id, scanned_at, operator_name)
@@ -1900,7 +1972,10 @@ def scan(payload, operator_name="scanner"):
         job = get_job(parsed["job_run_id"])
         if not job or job["batch_id"] != parsed["batch_id"] or job["model_code_snapshot"] != parsed["model_code"] or job["machine_no_snapshot"] != parsed["machine_no"]:
             raise ValueError("找不到相符的報工資料")
-        if kind == "START":
+        pause_result = apply_pause_scan(db, [job], kind, scanner_id, scanned_at, operator_name)
+        if pause_result:
+            result, message = pause_result
+        elif kind == "START":
             if job["status"] == "created":
                 db.execute("UPDATE job_run SET status='started',started_at=?,updated_at=? WHERE job_run_id=?", (scanned_at, scanned_at, job["job_run_id"]))
                 result, message = "success", f"START 成功：{job['machine_no_snapshot']}"
@@ -1922,7 +1997,7 @@ def scan(payload, operator_name="scanner"):
     except ValueError as exc:
         result, message = "invalid", str(exc)
         db.execute("INSERT INTO scan_event(event_id,payload,result,message,scanned_at,operator_name) VALUES(?,?,?,?,?,?)", (event_id, payload, result, message, scanned_at, operator_name))
-    if result == "success" and kind == "FINISH":
+    if result == "success" and kind == "FINISH" and not pause_result:
         sync_production_management()
     db.commit()
     return {"event_id": event_id, "result": result, "message": message, "scanned_at": scanned_at}
@@ -1953,6 +2028,8 @@ def query_report(filters):
     status_group = (filters.get("status_group") or "").strip()
     if status_group == "incomplete":
         clauses.append("j.status IN ('created','started')")
+    elif status_group == "paused":
+        clauses.append("j.status='started' AND EXISTS(SELECT 1 FROM job_pause p WHERE p.job_run_id=j.job_run_id AND p.resumed_at IS NULL)")
     elif status_group == "finished":
         clauses.append("j.status='finished'")
     elif status_group == "cancelled":
@@ -1972,7 +2049,7 @@ def query_report(filters):
         if value:
             clauses.append(f"substr(j.created_at,1,10) {op} ?")
             params.append(value)
-    sql = "SELECT j.* FROM job_run j"
+    sql = "SELECT j.*, EXISTS(SELECT 1 FROM job_pause p WHERE p.job_run_id=j.job_run_id AND p.resumed_at IS NULL) AS is_paused FROM job_run j"
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     return db.execute(sql + " ORDER BY j.created_at DESC, j.id DESC", params).fetchall()
@@ -1990,11 +2067,12 @@ def summarize_report_by_operator(rows):
                 "assembly_quantity": 0,
                 "finished": 0,
                 "started": 0,
+                "paused": 0,
                 "created": 0,
                 "cancelled": 0,
             },
         )
-        status = row["status"]
+        status = "paused" if row["status"] == "started" and row["is_paused"] else row["status"]
         if status in summary:
             summary[status] += 1
         if status != "cancelled":
@@ -2024,7 +2102,7 @@ def export_xlsx(rows, path):
         return "'" + value if value[:1] in {"=", "+", "-", "@"} else value
 
     for row in rows:
-        values = [row["model_name_snapshot"], row["product_serial"] or row["machine_no_snapshot"], assembly_stage_label(row["assembly_stage"]), status_label(row["status"]), format_datetime(row["started_at"]), format_datetime(row["finished_at"]), format_duration(row["started_at"], row["finished_at"], row["status"]), row["operator_name"]]
+        values = [row["model_name_snapshot"], row["product_serial"] or row["machine_no_snapshot"], assembly_stage_label(row["assembly_stage"]), report_status(row), format_datetime(row["started_at"]), format_datetime(row["finished_at"]), job_duration(row), row["operator_name"]]
         ws.append([excel_value(v) for v in values])
     for cell in ws[1]:
         header_font = copy(cell.font)
@@ -2034,7 +2112,7 @@ def export_xlsx(rows, path):
         ws.column_dimensions[get_column_letter(idx)].width = min(max(len(header) + 2, 12), 24)
 
     stats = wb.create_sheet("員工統計")
-    stats_headers = ["組裝人員", "組裝數量", "已完成", "進行中", "未開始", "已取消", "完成率"]
+    stats_headers = ["組裝人員", "組裝數量", "已完成", "進行中", "暫停", "未開始", "已取消", "完成率"]
     stats.append(stats_headers)
     for summary in summarize_report_by_operator(rows):
         stats.append(
@@ -2043,6 +2121,7 @@ def export_xlsx(rows, path):
                 summary["assembly_quantity"],
                 summary["finished"],
                 summary["started"],
+                summary["paused"],
                 summary["created"],
                 summary["cancelled"],
                 summary["completion_rate"] / 100,
@@ -2052,7 +2131,7 @@ def export_xlsx(rows, path):
         header_font = copy(cell.font)
         header_font.bold = True
         cell.font = header_font
-    for cell in stats["G"][1:]:
+    for cell in stats["H"][1:]:
         cell.number_format = "0.0%"
     for idx, header in enumerate(stats_headers, 1):
         stats.column_dimensions[get_column_letter(idx)].width = min(max(len(header) + 4, 12), 24)

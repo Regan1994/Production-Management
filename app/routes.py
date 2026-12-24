@@ -333,12 +333,20 @@ def batch_delete(batch_id):
 
 @bp.route("/scan", methods=["GET", "POST"])
 def scan_page():
+    if "scanner_id" not in session:
+        session["scanner_id"] = secrets.token_urlsafe(24)
     if request.method == "POST":
         payload = request.form.get("payload", "")
-        result = scan(payload, "scanner")
+        result = scan(payload, "scanner", session["scanner_id"])
         result["payload"] = payload
         return render_template("scan.html", result=result)
     return render_template("scan.html", result=None)
+
+
+@bp.get("/scan/pause-barcode")
+def pause_barcode():
+    from .services import PAUSE_BARCODE
+    return render_template("pause_barcode.html", barcode=PAUSE_BARCODE, code128_svg=code128_svg)
 
 
 @bp.get("/api/portal/v1/active-work")
@@ -362,20 +370,71 @@ def portal_active_work():
 
 @bp.post("/api/scan")
 def api_scan():
-    result = scan(request.json.get("payload", "") if request.is_json else request.form.get("payload", ""), request.json.get("operator_name", "scanner") if request.is_json else request.form.get("operator_name", "scanner"))
+    data = request.json if request.is_json else request.form
+    result = scan(data.get("payload", ""), data.get("operator_name", "scanner"), data.get("scanner_id"))
     return jsonify(result), 200 if result["result"] in {"success", "duplicate"} else 400
 
 
 @bp.route("/reports", methods=["GET", "POST"])
 def reports():
     filters = request.form.to_dict() if request.method == "POST" else request.args.to_dict()
-    rows = query_report(filters)
-    return render_template("reports.html", rows=rows, summaries=summarize_report_by_operator(rows), filters=filters, operators=list_report_operators())
+    detail_tab = filters.get("detail_tab") or filters.get("status_group") or "incomplete"
+    if detail_tab not in {"incomplete", "finished", "cancelled"}:
+        detail_tab = "incomplete"
+    base_filters = {key: value for key, value in filters.items() if key not in {"detail_tab", "page"}}
+    # The status group and the detail tab both select a product group.
+    # Keep pause filtering independent so the incomplete tab can show pauses.
+    if base_filters.get("status_group") in {"incomplete", "finished"}:
+        base_filters.pop("status_group")
+    rows = query_report(base_filters)
+    groups = {
+        "incomplete": [row for row in rows if row["status"] in {"created", "started"}],
+        "finished": [row for row in rows if row["status"] == "finished"],
+        "cancelled": [row for row in rows if row["status"] == "cancelled"],
+    }
+    if base_filters.get("status_group") == "paused":
+        detail_tab = "incomplete"
+    elif base_filters.get("status_group") == "cancelled":
+        detail_tab = "cancelled"
+    page_size = 25
+    detail_rows = groups[detail_tab]
+    page_count = max(1, (len(detail_rows) + page_size - 1) // page_size)
+    try:
+        page = max(1, min(int(filters.get("page", 1)), page_count))
+    except (TypeError, ValueError):
+        page = 1
+    def detail_url(tab, page_number=1):
+        link_filters = dict(base_filters)
+        if link_filters.get("status_group") == "paused" and tab != "incomplete":
+            link_filters.pop("status_group")
+        if link_filters.get("status_group") == "cancelled" and tab != "cancelled":
+            link_filters.pop("status_group")
+        return url_for("main.reports", **link_filters, detail_tab=tab, page=page_number)
+    tabs = [
+        {"key": key, "title": title, "count": len(groups[key]), "url": detail_url(key)}
+        for key, title in (("incomplete", "未完成"), ("finished", "已完成"), ("cancelled", "已取消"))
+        if key != "cancelled" or groups[key] or detail_tab == "cancelled"
+    ]
+    summary_rows = groups[filters["status_group"]] if filters.get("status_group") in {"incomplete", "finished"} else rows
+    return render_template(
+        "reports.html", rows=rows, detail_rows=detail_rows[(page-1)*page_size:page*page_size],
+        detail_tab=detail_tab, tabs=tabs, page=page, page_count=page_count,
+        detail_total=len(detail_rows), previous_url=detail_url(detail_tab, page-1) if page > 1 else None,
+        next_url=detail_url(detail_tab, page+1) if page < page_count else None,
+        summaries=summarize_report_by_operator(summary_rows), filters=filters, operators=list_report_operators(),
+    )
 
 
 @bp.post("/reports/export")
 def reports_export():
     filters = request.form.to_dict()
+    tab = filters.pop("detail_tab", None)
+    filters.pop("page", None)
+    if tab in {"incomplete", "finished", "cancelled"}:
+        if filters.get("status_group") not in {"paused"}:
+            filters["status_group"] = tab
+        elif tab != "incomplete":
+            filters["status_group"] = tab
     rows = query_report(filters)
     tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
     tmp.close()

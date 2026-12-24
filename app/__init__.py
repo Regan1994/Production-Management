@@ -6,7 +6,7 @@ from flask import Flask
 
 from config import Config
 from .db import close_db, init_db
-from .services import assembly_stage_label, format_datetime, format_duration, status_label
+from .services import assembly_stage_label, format_datetime, format_duration, status_label, job_duration, report_status
 
 
 def create_app(test_config=None):
@@ -23,7 +23,7 @@ def create_app(test_config=None):
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         app.logger.addHandler(handler)
     app.logger.setLevel(logging.INFO)
-    app.jinja_env.globals.update(assembly_stage_label=assembly_stage_label, format_datetime=format_datetime, format_duration=format_duration, status_label=status_label)
+    app.jinja_env.globals.update(assembly_stage_label=assembly_stage_label, format_datetime=format_datetime, format_duration=format_duration, status_label=status_label, job_duration=job_duration, report_status=report_status)
     app.teardown_appcontext(close_db)
 
     with app.app_context():

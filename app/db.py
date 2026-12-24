@@ -293,6 +293,19 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (15, utc_now()))
     ensure_ttj_combined_models(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (16, utc_now()))
+    db.execute("""CREATE TABLE IF NOT EXISTS job_pause (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_run_id TEXT NOT NULL REFERENCES job_run(job_run_id) ON DELETE CASCADE,
+        paused_at TEXT NOT NULL,
+        resumed_at TEXT,
+        operator_name TEXT NOT NULL
+    )""")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_job_pause_open ON job_pause(job_run_id) WHERE resumed_at IS NULL")
+    db.execute("""CREATE TABLE IF NOT EXISTS scan_pause_pending (
+        scanner_id TEXT PRIMARY KEY,
+        armed_at TEXT NOT NULL
+    )""")
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (17, utc_now()))
     if needs_batch_mode_migration:
         db.execute("UPDATE app_settings SET value='batch', updated_at=? WHERE key='batch_scan_mode'", (utc_now(),))
     db.execute(
@@ -320,11 +333,17 @@ def ensure_ttj_combined_models(db):
         ).fetchone()
         if source is None:
             continue
+        base_code = "GROUP-" + combined_name
+        code = base_code
+        suffix = 2
+        while db.execute("SELECT 1 FROM model_master WHERE model_code=? COLLATE NOCASE", (code,)).fetchone():
+            code = f"{base_code}~{suffix}"
+            suffix += 1
         db.execute(
             """INSERT INTO model_master(
                 model_name,model_code,serial_prefix,pairing_role,description,is_active,created_at,updated_at
             ) VALUES(?,?,?,'none',?,?,?,?)""",
-            (combined_name, "GROUP-" + combined_name, "L", "共用基本機型", source["is_active"], now, now),
+            (combined_name, code, "L", "共用基本機型", source["is_active"], now, now),
         )
 
 

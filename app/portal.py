@@ -19,6 +19,7 @@ def active_work(db):
         FROM job_run j
         JOIN production_batch b ON b.batch_id=j.batch_id
         WHERE j.status='started' AND j.finished_at IS NULL AND b.cancelled_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM job_pause p WHERE p.job_run_id=j.job_run_id AND p.resumed_at IS NULL)
         ORDER BY j.id
     """)
     groups = {}
