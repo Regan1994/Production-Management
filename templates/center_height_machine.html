@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="page-heading">
+  <p class="eyebrow">三次元・單台量測</p>
+  <h1>{{ machine.product_serial }}</h1>
+  <p>{{ machine.model_name_snapshot }}・噴漆{{ '完成' if machine.painted_at else '未完成' }}</p>
+  <a class="button small" href="{{ url_for('main.center_height', category=return_category, series=return_series, q=return_query, page=return_page) }}">返回量測表</a>
+</section>
+<section class="panel inspection-edit-panel">
+  <h2>編輯這台量測值</h2>
+  <p class="muted">空白欄位可稍後補登。儲存時只會更新 {{ machine.product_serial }}，修改會留下操作紀錄。</p>
+  <form method="post">
+    <input type="hidden" name="page" value="{{ return_page }}">
+    <input type="hidden" name="q" value="{{ return_query }}">
+    <input type="hidden" name="category" value="{{ return_category }}">
+    <input type="hidden" name="series" value="{{ return_series }}">
+    <div class="inspection-edit-grid">
+      {% for key in metric_keys %}
+      <label>{{ fields[key][0] }}
+        <input name="{{ key }}" value="{{ values.get(key, '') }}" type="text" {% if fields[key][1] != 'text' %}inputmode="decimal"{% endif %} autocomplete="off">
+      </label>
+      {% endfor %}
+      <label>量測人員
+        <input name="operator_name" value="{{ values.get('operator_name', machine.inspection_by or '三次元') }}" required>
+      </label>
+    </div>
+    <div class="inspection-edit-actions">
+      <button class="button primary">儲存這台量測值</button>
+      <a class="button" href="{{ url_for('main.center_height', category=return_category, series=return_series, q=return_query, page=return_page) }}">取消並返回</a>
+    </div>
+  </form>
+</section>
+{% if calibration_keys %}
+<section class="panel inspection-edit-panel">
+  <h2>校機資料</h2>
+  <p class="muted">這些數值由校機流程提供。目前系統尚未連動，三次元頁面只顯示既有資料，不在此編輯。</p>
+  <div class="inspection-edit-grid">
+    {% for key in calibration_keys %}
+    <div><strong>{{ fields[key][0] }}</strong><p>{{ machine.measurements.get(key) or '尚無資料' }}</p></div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

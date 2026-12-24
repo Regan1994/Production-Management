@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="page-heading">
+  <h1>Excel 歷史匯入資料</h1>
+  <p class="muted">保留原表欄位與資料供查閱。尚無組裝機台對應的製號保存在此。</p>
+  <a class="button small" href="{{ url_for('main.center_height') }}">返回量測清單</a>
+</section>
+<section class="panel">
+  <form method="get" class="filters">
+    <label>工作表
+      <select name="sheet">
+        {% for name in sheets %}<option value="{{ name }}" {% if name == sheet %}selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>製號 <input name="q" value="{{ query }}"></label>
+    <button class="button">查詢</button>
+  </form>
+  <div class="table-wrap">
+    <table class="inspection-table">
+      <thead><tr>{% for header in headers %}<th>{{ header }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>{% for header in headers %}<td>{{ row[loop.index0] if loop.index0 < row|length and row[loop.index0] is not none else '—' }}</td>{% endfor %}</tr>
+      {% else %}
+        <tr><td colspan="{{ headers|length }}">沒有符合的資料。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <nav class="pagination">
+    <span>共 {{ total }} 筆・第 {{ page }} / {{ pages }} 頁</span>
+    {% if page > 1 %}<a class="button small" href="{{ url_for('main.center_height_history', sheet=sheet, q=query, page=page-1) }}">上一頁</a>{% endif %}
+    {% if page < pages %}<a class="button small" href="{{ url_for('main.center_height_history', sheet=sheet, q=query, page=page+1) }}">下一頁</a>{% endif %}
+  </nav>
+</section>
+{% endblock %}

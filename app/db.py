@@ -146,6 +146,15 @@ CREATE TABLE IF NOT EXISTS production_machine (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS machine_inspection_metric (
+    machine_id INTEGER NOT NULL REFERENCES production_machine(id) ON DELETE CASCADE,
+    metric_key TEXT NOT NULL,
+    value_text TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    PRIMARY KEY (machine_id, metric_key)
+);
+
 CREATE TABLE IF NOT EXISTS sales_order (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_no TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -269,6 +278,10 @@ def init_db():
     migrate_sales_order_details(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (11, utc_now()))
     migrate_production_machine_notes(db)
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(production_machine)")}
+    for column in ("inspection_profile", "import_customer", "import_warranty", "import_sheet"):
+        if column not in columns:
+            db.execute(f"ALTER TABLE production_machine ADD COLUMN {column} TEXT")
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (12, utc_now()))
     migrate_center_height_pairing(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (13, utc_now()))
@@ -293,8 +306,8 @@ def init_db():
 def migrate_production_management(db):
     """Backfill the production-management hand-off from already finished jobs.
 
-    A normal model needs its one finished job.  A five-axis product is handed
-    over only after all four independently recorded stages are finished.
+    A normal model needs its one finished job. A five-axis product is handed
+    over when its combination (組) stage is finished.
     """
     now = utc_now()
     db.execute(
@@ -319,13 +332,11 @@ def migrate_production_management(db):
             completed_at,source_job_run_id,created_at,updated_at
         )
         SELECT j.product_serial,j.model_id,j.model_name_snapshot,j.model_code_snapshot,
-               MAX(j.finished_at),
-               MAX(CASE WHEN j.assembly_stage='組' THEN j.job_run_id END), ?,?
+               j.finished_at,j.job_run_id,?,?
         FROM job_run j
         WHERE j.product_serial IS NOT NULL
-          AND j.assembly_stage IN ('旋','傾','尾','組')
-        GROUP BY j.product_serial,j.model_id,j.model_name_snapshot,j.model_code_snapshot
-        HAVING COUNT(DISTINCT CASE WHEN j.status='finished' THEN j.assembly_stage END)=4
+          AND j.assembly_stage='組'
+          AND j.status='finished'
         """,
         (now, now),
     )
@@ -415,7 +426,11 @@ def migrate_sales_order_details(db):
 
 def migrate_product_serials(db):
     if db.execute("SELECT 1 FROM schema_migrations WHERE version=3").fetchone():
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_job_run_product_serial ON job_run(product_serial) WHERE product_serial IS NOT NULL")
+        # The later five-axis migration permits one serial per assembly stage.
+        # Recreating the old serial-only index on startup would reject those
+        # legitimate rows before migrate_job_assembly_stage can run.
+        if "assembly_stage" not in {row["name"] for row in db.execute("PRAGMA table_info(job_run)")}:
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_job_run_product_serial ON job_run(product_serial) WHERE product_serial IS NOT NULL")
         return
 
     model_columns = {row["name"] for row in db.execute("PRAGMA table_info(model_master)")}

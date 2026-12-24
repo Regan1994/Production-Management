@@ -1,4 +1,5 @@
 import tempfile
+import json
 import hmac
 import secrets
 import sqlite3
@@ -6,11 +7,15 @@ from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-from flask import Blueprint, current_app, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask import Blueprint, abort, current_app, flash, jsonify, redirect, render_template, request, send_file, session, url_for
 
 from .barcode import code128_svg
 from .db import get_db
-from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_center_height_machines, list_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line
+from .services import inspection_list_details
+from .inspection import profile_for_machine, CALIBRATION_FIELDS, CATEGORIES, FIELDS, PROFILES, SERIES_OPTIONS_BY_CATEGORY, category_for_model, editable_fields, profile_for_model, series_for_model
+from .inspection_export import available_inspection_years, export_inspection_workbook
+from .inspection_export_layout import SOURCE_LAYOUTS
+from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_inspection_machine, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_categorized_inspection_machines, list_center_height_machines, list_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, record_inspection_by_serial, list_inspection_machines, reassign_machine, restore_database, scan, set_assembly_worker_active, summarize_report_by_operator, ttj_assembly_size_group, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line
 
 bp = Blueprint("main", __name__)
 
@@ -21,7 +26,7 @@ WORKFLOW_ENDPOINTS = {
     "main.order_cancel", "main.order_delete", "main.order_assignment", "main.order_line_assign",
     "main.order_tailstock_pair", "main.machine_assign", "main.machine_unassign",
     "main.machine_reassign", "main.machine_paint_complete", "main.machine_paint_complete_by_serial",
-    "main.machine_paint_complete_selected", "main.production_machine_note", "main.center_height",
+    "main.machine_paint_complete_selected", "main.production_machine_note", "main.center_height", "main.center_height_machine", "main.center_height_sheet", "main.center_height_sheet_save", "main.center_height_history", "main.center_height_export",
     "main.tailstock_pairing", "main.tailstock_pairing_create", "main.tailstock_pairing_cancel",
 }
 
@@ -193,10 +198,17 @@ def job_new():
 
 def render_job_form(flow, model_id, serial_text="", chosen_worker=""):
     models = [model for model in list_models(True) if assembly_model_group(model["model_name"]) == flow]
+    ttj_model_groups = []
+    if flow == "ttj":
+        grouped = {}
+        for model in models:
+            grouped.setdefault(ttj_assembly_size_group(model["model_name"]), []).append(model)
+        order = ("210／250／255（同一種機台）", "320", "400 及以上（400 機台搭配墊高塊）", "其他尺寸（125／170）", "其他尺寸")
+        ttj_model_groups = [(label, grouped[label]) for label in order if label in grouped]
     selected = next((model for model in models if str(model["id"]) == str(model_id)), None)
     serial_values = serial_text.split("\n")[:30] if serial_text else []
     serial_values.extend([""] * (30 - len(serial_values)))
-    return render_template("job_new.html", models=models, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, flow=flow, serial_values=serial_values, chosen_worker=chosen_worker)
+    return render_template("job_new.html", models=models, ttj_model_groups=ttj_model_groups, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, flow=flow, serial_values=serial_values, chosen_worker=chosen_worker)
 
 
 @bp.get("/jobs/tailstock")
@@ -303,6 +315,25 @@ def scan_page():
     return render_template("scan.html", result=None)
 
 
+@bp.get("/api/portal/v1/active-work")
+def portal_active_work():
+    from .portal import active_work
+    key = current_app.config.get("PORTAL_SERVICE_KEY", "")
+    supplied = request.headers.get("Authorization", "")
+    expected = "Bearer " + key
+    if not key or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        response = jsonify(error="unauthorized")
+        response.status_code = 401
+    else:
+        try:
+            response = jsonify(active_work(get_db()))
+        except (sqlite3.Error, ValueError, OverflowError):
+            response = jsonify(error="service_unavailable")
+            response.status_code = 503
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @bp.post("/api/scan")
 def api_scan():
     result = scan(request.json.get("payload", "") if request.is_json else request.form.get("payload", ""), request.json.get("operator_name", "scanner") if request.is_json else request.form.get("operator_name", "scanner"))
@@ -364,22 +395,183 @@ def assignment_home():
 @bp.route("/center-height", methods=["GET", "POST"])
 def center_height():
     if request.method == "POST":
+        serial = request.form.get("product_serial", "")
         try:
-            machine = record_center_height_by_serial(
-                request.form.get("product_serial"),
-                request.form.get("center_height"),
+            machine = record_inspection_by_serial(
+                serial,
+                request.form,
                 request.form.get("operator_name", "三次元"),
             )
-            flash(f"{machine['product_serial']} 的中心高度已儲存", "success")
+            flash(f"{machine['product_serial']} 的三次元量測值已儲存", "success")
         except ValueError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("main.center_height", q=request.form.get("product_serial", "")))
-    query = request.args.get("q", "")
+        return redirect(url_for("main.center_height", q=serial, profile=request.form.get("profile", "")))
+    query = request.args.get("q", "").strip()
+    machines, category, series, profile = list_categorized_inspection_machines(
+        query,
+        request.args.get("category", ""),
+        request.args.get("series", ""),
+        request.args.get("profile", ""),
+    )
+    total = len(machines)
+    page_count = max(1, (total + 24) // 25)
+    page = min(page_count, max(1, request.args.get("page", 1, type=int)))
+    machines = machines[(page - 1) * 25:page * 25]
+    details = inspection_list_details([machine["id"] for machine in machines])
+    groups = get_db().execute(
+        """SELECT import_sheet AS name, MIN(id) AS machine_id, COUNT(*) AS quantity
+           FROM production_machine WHERE import_sheet IS NOT NULL
+           GROUP BY import_sheet ORDER BY import_sheet COLLATE NOCASE"""
+    ).fetchall()
     return render_template(
-        "center_height.html",
-        machines=list_center_height_machines(query),
+        "center_height.html", groups=groups,
+        machines=machines,
+        details=details,
+        page=page,
+        page_count=page_count,
+        total=total,
         query=query,
-        selected_machine=get_center_height_machine_by_serial(query),
+        category=category,
+        series=series,
+        categories={"all": "全部", **CATEGORIES},
+        series_options_by_category=SERIES_OPTIONS_BY_CATEGORY,
+        profile=profile,
+        fields=FIELDS,
+        metric_keys=tuple(dict.fromkeys(key for _, keys in PROFILES.values() for key in keys)) if profile == "all" else PROFILES[profile][1],
+        calibration_fields=CALIBRATION_FIELDS,
+        export_years=available_inspection_years(get_db()) or [date.today().year],
+    )
+
+
+
+@bp.get("/center-height/history")
+def center_height_history():
+    db = get_db()
+    layouts = {layout["name"]: layout for layout in SOURCE_LAYOUTS}
+    sheet = request.args.get("sheet", next(iter(layouts)))
+    if sheet not in layouts:
+        abort(400)
+    query = request.args.get("q", "").strip()
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='excel_history_row'").fetchone()
+    rows = []
+    total = 0
+    page = 1
+    pages = 1
+    if exists:
+        params = (sheet, f"%{query}%")
+        total = db.execute("SELECT COUNT(*) FROM excel_history_row WHERE sheet=? AND serial LIKE ?", params).fetchone()[0]
+        pages = max(1, (total + 24) // 25)
+        page = min(pages, max(1, request.args.get("page", 1, type=int)))
+        rows = [json.loads(row[0]) for row in db.execute(
+            "SELECT values_json FROM excel_history_row WHERE sheet=? AND serial LIKE ? ORDER BY row_number LIMIT 25 OFFSET ?",
+            (*params, (page - 1) * 25),
+        )]
+    return render_template("center_height_history.html", sheets=layouts, sheet=sheet,
+                           headers=layouts[sheet]["headers"], rows=rows, query=query,
+                           page=page, pages=pages, total=total)
+
+
+@bp.get("/center-height/export")
+def center_height_export():
+    years = available_inspection_years(get_db())
+    year = request.args.get("year", type=int) or (years[0] if years else date.today().year)
+    scope = request.args.get("scope")
+    if scope not in (None, "all", "series"):
+        abort(400)
+    series = request.args.get("series", "") if scope != "all" else None
+    if not series:
+        series = None if scope != "series" else ""
+    try:
+        output = export_inspection_workbook(get_db(), year, series)
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("main.center_height"))
+    filename = f"三次元製造表_{year}_{series or '全部'}.xlsx"
+    return send_file(output, as_attachment=True, download_name=filename, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@bp.get("/center-height/sheet/<int:machine_id>")
+def center_height_sheet(machine_id):
+    machine = get_inspection_machine(machine_id)
+    if machine is None:
+        abort(404)
+    model = machine["model_name_snapshot"]
+    profile = profile_for_machine(machine)
+    rows, _, _ = list_inspection_machines("", profile)
+    source_group = machine["import_sheet"] if "import_sheet" in machine.keys() else None
+    rows = sorted(
+        (row for row in rows if
+         (row.get("import_sheet") == source_group if source_group else row["model_name_snapshot"] == model)
+         and profile_for_machine(row) == profile),
+        key=lambda row: row["product_serial"].casefold(),
+    )
+    index = next(i for i, row in enumerate(rows) if row["id"] == machine_id)
+    page_count = max(1, (len(rows) + 24) // 25)
+    page = min(page_count, max(1, request.args.get("sheet_page", index // 25 + 1, type=int)))
+    return render_template(
+        "center_height_sheet.html", rows=rows[(page - 1) * 25:page * 25],
+        model=source_group or model, machine_id=machine_id, page=page, page_count=page_count,
+        total=len(rows), fields=FIELDS, metric_keys=PROFILES[profile][1],
+        editable_keys=editable_fields(profile), calibration_fields=CALIBRATION_FIELDS,
+        return_category=request.args.get("category", "all"),
+        return_series=request.args.get("series", "all"),
+        return_query=request.args.get("q", ""),
+        return_page=max(1, request.args.get("page", 1, type=int)),
+    )
+
+
+@bp.post("/center-height/sheet/<int:machine_id>/save")
+def center_height_sheet_save(machine_id):
+    machine = get_inspection_machine(machine_id)
+    if machine is None:
+        abort(404)
+    try:
+        record_inspection_by_serial(machine["product_serial"], request.form, request.form.get("operator_name", "三次元"))
+    except ValueError as exc:
+        if request.accept_mimetypes.best == "application/json":
+            return jsonify(error=str(exc)), 400
+        flash(str(exc), "error")
+    else:
+        if request.accept_mimetypes.best == "application/json":
+            return jsonify(ok=True)
+        flash("量測值已儲存", "success")
+    return redirect(url_for("main.center_height_sheet", machine_id=machine_id))
+
+
+@bp.route("/center-height/machines/<int:machine_id>", methods=["GET", "POST"])
+def center_height_machine(machine_id):
+    machine = get_inspection_machine(machine_id)
+    if machine is None:
+        abort(404)
+    profile = profile_for_machine(machine)
+    return_query = request.values.get("q", "")
+    return_page = max(1, request.values.get("page", 1, type=int))
+    return_category = request.values.get("category") or category_for_model(machine["model_name_snapshot"])
+    return_series = request.values.get("series") or series_for_model(machine["model_name_snapshot"])
+    if request.method == "POST":
+        try:
+            record_inspection_by_serial(
+                machine["product_serial"],
+                request.form,
+                request.form.get("operator_name", "三次元"),
+            )
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash(f"{machine['product_serial']} 的三次元量測值已儲存", "success")
+            return redirect(url_for("main.center_height_machine", machine_id=machine_id, q=return_query, category=return_category, series=return_series, page=return_page))
+    return render_template(
+        "center_height_machine.html",
+        machine=machine,
+        profile=profile,
+        metric_keys=editable_fields(profile),
+        calibration_keys=[],
+        fields=FIELDS,
+        values=request.form if request.method == "POST" else machine["measurements"],
+        return_query=return_query,
+        return_page=return_page,
+        return_category=return_category,
+        return_series=return_series,
     )
 
 

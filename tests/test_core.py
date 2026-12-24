@@ -5,7 +5,7 @@ import pytest
 
 from app import create_app as build_app
 from app.db import get_db
-from app.services import add_sales_order_line, assign_machine, backup_database, complete_batch_for_test, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, create_serial_list_batch, delete_assembly_worker, delete_batch, ensure_barcodes, format_datetime, format_duration, get_assembly_worker, get_job, get_order_tailstock_recommendations, get_tailstock_candidates, is_tailstock_model, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, update_assembly_worker, verify_sqlite_backup
+from app.services import add_sales_order_line, assign_machine, backup_database, complete_batch_for_test, create_assembly_worker, create_batch, create_machine_range, create_model, create_sales_order, create_serial_list_batch, delete_assembly_worker, delete_batch, ensure_barcodes, format_datetime, format_duration, get_assembly_worker, get_job, get_order_tailstock_recommendations, get_tailstock_candidates, is_tailstock_model, list_order_lines, machine_ids_from_numbers, mark_machine_painted, mark_machine_painted_by_serial, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, record_inspection_by_serial, list_inspection_machines, reassign_machine, restore_database, scan, set_assembly_worker_active, set_setting, status_label, summarize_report_by_operator, unassign_machine, update_assembly_worker, verify_sqlite_backup
 
 
 def setup_data(app):
@@ -227,7 +227,7 @@ def test_test_completion_uses_normal_scan_flow_without_hardware(app):
         assert [machine["product_serial"] for machine in production_inventory()[1]] == ["E17-01", "E17-02"]
 
 
-def test_five_axis_enters_inventory_only_after_all_four_stages_finish(app):
+def test_five_axis_enters_inventory_after_combination_finishes(app):
     with app.app_context():
         model_id = create_model("FHR-255CL", "FHR255CL", serial_prefix="F")
         for stage in ("旋", "傾", "尾"):
@@ -245,6 +245,29 @@ def test_five_axis_enters_inventory_only_after_all_four_stages_finish(app):
         summary, machines = production_inventory()
         assert summary[0]["completed_count"] == 1
         assert [row["product_serial"] for row in machines] == ["F17-01"]
+
+
+def test_restart_accepts_same_five_axis_serial_in_four_stages(app, tmp_path):
+    with app.app_context():
+        model_id = create_model("FHR-255CL", "FHR255CL", serial_prefix="F")
+        for stage in ("旋", "傾", "尾", "組"):
+            batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator", stage)
+            complete_batch_for_test(batch_id)
+        assert get_db().execute("SELECT COUNT(*) FROM job_run WHERE product_serial='F17-01'").fetchone()[0] == 4
+
+    reopened = build_app({
+        "TESTING": True,
+        "DATABASE": app.config["DATABASE"],
+        "BACKUP_DIRECTORY": str(tmp_path / "backups"),
+        "SECRET_KEY": "test",
+    })
+    with reopened.app_context():
+        db = get_db()
+        assert db.execute("SELECT COUNT(*) FROM job_run WHERE product_serial='F17-01'").fetchone()[0] == 4
+        indexes = {row["name"] for row in db.execute("PRAGMA index_list(job_run)")}
+        assert "uq_job_run_product_serial" not in indexes
+        assert {"uq_job_run_product_stage", "uq_job_run_product_serial_standard"} <= indexes
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_production_management_page_shows_inventory(client, app):
@@ -1223,9 +1246,9 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'class="brand" href="/assembly"' in assembly_page
     assert '<body class="assembly-theme assembly-home">' in assembly_page
     assert 'class="assembly-version"' in assembly_page
-    assert 'Update1-adjust-1218' in assembly_page
+    assert 'Update3-WindowNoCMD-1223' in assembly_page
     assert '<body class="assembly-theme">' not in assignment_page
-    assert 'Update1-adjust-1218' not in assignment_page
+    assert 'Update3-WindowNoCMD-1223' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page
 
 
@@ -1379,4 +1402,289 @@ def test_debug_clear_selected_data_has_recoverable_backup(client, app):
     with sqlite3.connect(backups[0]) as original:
         assert original.execute("SELECT COUNT(*) FROM job_run").fetchone()[0] == 2
         assert original.execute("SELECT COUNT(*) FROM model_master").fetchone()[0] == 1
+
+
+
+def test_inspection_table_accepts_unpainted_completed_machine_and_preserves_pairing_height(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 2, "operator")
+        complete_batch_for_test(batch_id)
+        machine = get_db().execute("SELECT * FROM production_machine ORDER BY id").fetchone()
+        assert machine["painted_at"] is None
+        serial = machine["product_serial"]
+        machine_id = machine["id"]
+
+    page = client.get("/center-height?profile=standard").get_data(as_text=True)
+    assert serial in page
+    assert "真直度" not in page and "分割精度" not in page
+    assert 'name="center_height"' not in page
+    assert f"/center-height/sheet/{machine_id}" in page
+    detail = client.get(f"/center-height/machines/{machine_id}").get_data(as_text=True)
+    assert "真直度" in detail and "分割精度" in detail
+    assert 'name="center_height"' in detail
+
+    response = client.post(f"/center-height/machines/{machine_id}", data={
+        "center_height": "190.002",
+        "straightness": "0.006",
+        "indexing_accuracy": '12"13"(5"6")',
+        "operator_name": "檢測員",
+    }, follow_redirects=True)
+    assert response.status_code == 200
+    assert "三次元量測值已儲存" in response.get_data(as_text=True)
+    with app.app_context():
+        row = get_db().execute("SELECT center_height_microns,painted_at FROM production_machine WHERE product_serial=?", (serial,)).fetchone()
+        assert row["center_height_microns"] == 190002 and row["painted_at"] is None
+        assert get_db().execute("SELECT COUNT(*) FROM production_machine WHERE center_height_microns IS NULL").fetchone()[0] == 1
+        metrics = dict(get_db().execute("SELECT metric_key,value_text FROM machine_inspection_metric"))
+        assert metrics["straightness"] == "0.006"
+        assert metrics["indexing_accuracy"] == '12"13"(5"6")'
+        machines, profile, _ = list_inspection_machines(serial, "standard")
+        assert profile == "standard"
+        assert machines[0]["measurements"]["center_height"] == "190.002"
+        with pytest.raises(ValueError, match="真直度"):
+            record_inspection_by_serial(serial, {"center_height": "200.000", "straightness": "invalid"}, "檢測員")
+        assert get_db().execute("SELECT center_height_microns FROM production_machine WHERE product_serial=?", (serial,)).fetchone()[0] == 190002
+
+
+def test_five_axis_inspection_has_no_center_height_field(client, app):
+    with app.app_context():
+        model_id = create_model("FHR-255", "FHR255", serial_prefix="Z")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator", assembly_stage="組")
+        assert production_inventory()[1] == []
+        complete_batch_for_test(batch_id)
+        machine = get_db().execute("SELECT id,product_serial FROM production_machine").fetchone()
+        assert machine is not None
+        assert get_db().execute(
+            "SELECT COUNT(*) FROM job_run WHERE product_serial=? AND assembly_stage IN ('旋','傾','尾')",
+            (machine["product_serial"],),
+        ).fetchone()[0] == 0
+        serial = machine["product_serial"]
+        machine_id = machine["id"]
+    page = client.get("/center-height?profile=fhr").get_data(as_text=True)
+    assert "傾斜中心線與底部平行度" not in page
+    assert 'name="center_height"' not in page
+    detail = client.get(f"/center-height/machines/{machine_id}").get_data(as_text=True)
+    assert "傾斜中心線與底部平行度" in detail
+    assert 'name="center_height"' not in detail
+    client.post(f"/center-height/machines/{machine_id}", data={"runout": "0.004", "operator_name": "檢測員"})
+    with app.app_context():
+        assert get_db().execute("SELECT center_height_microns FROM production_machine WHERE product_serial=?", (serial,)).fetchone()[0] is None
+        assert get_db().execute("SELECT value_text FROM machine_inspection_metric WHERE metric_key='runout'").fetchone()[0] == "0.004"
+
+
+def test_inspection_detail_requires_workflow_password(app):
+    locked = app.test_client()
+    assert locked.get("/center-height/machines/1").status_code == 302
+    assert locked.post("/center-height/machines/1", data={"center_height": "190.000"}).status_code == 302
+
+
+def test_calibration_values_can_be_entered_manually(client, app):
+    with app.app_context():
+        model_id = create_model("HR-255", "HR255", serial_prefix="E")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        complete_batch_for_test(batch_id)
+        machine = get_db().execute("SELECT id,product_serial FROM production_machine").fetchone()
+        for key, value in (("back_parallelism", "0.004"), ("center_hole_runout", "0.006")):
+            get_db().execute(
+                "INSERT INTO machine_inspection_metric(machine_id,metric_key,value_text,updated_at,updated_by) VALUES(?,?,?,?,?)",
+                (machine["id"], key, value, "2026-12-21T00:00:00", "校機"),
+            )
+        get_db().commit()
+
+    list_page = client.get("/center-height?profile=standard").get_data(as_text=True)
+    assert "0.004" not in list_page and "0.006" not in list_page
+    detail_url = f'/center-height/machines/{machine["id"]}'
+    detail = client.get(detail_url).get_data(as_text=True)
+    assert 'name="back_parallelism"' in detail
+    assert 'name="center_hole_runout"' in detail
+    assert "0.004" in detail and "0.006" in detail
+
+    client.post(detail_url, data={
+        "center_height": "190.002",
+        "back_parallelism": "0.999",
+        "center_hole_runout": "0.999",
+        "operator_name": "三次元",
+    })
+    with app.app_context():
+        saved = dict(get_db().execute(
+            "SELECT metric_key,value_text FROM machine_inspection_metric WHERE machine_id=?",
+            (machine["id"],),
+        ))
+        assert saved["back_parallelism"] == "0.999"
+        assert saved["center_hole_runout"] == "0.999"
+        assert get_db().execute(
+            "SELECT center_height_microns FROM production_machine WHERE id=?", (machine["id"],)
+        ).fetchone()[0] == 190002
+
+
+def test_inspection_categories_separate_four_five_and_tailstock(client, app):
+    from app.inspection import category_for_model, profile_for_model, series_for_model
+
+    assert (category_for_model("CHI-500x630+CTH-500"), series_for_model("CHI-500x630+CTH-500"), profile_for_model("CHI-500x630+CTH-500")) == ("four", "cxx", "cxx")
+    assert (category_for_model("MTHR-255"), series_for_model("MTHR-255")) == ("five", "mthr")
+    assert (category_for_model("RTA-170"), series_for_model("RTA-170")) == ("tailstock", "rta")
+
+    with app.app_context():
+        mthr = create_model("MTHR-255", "MTHR255", serial_prefix="M")
+        fhr = create_model("FHR-255", "FHR255", serial_prefix="F")
+        rta = create_model("RTA-170", "RTA170", serial_prefix="T")
+        for model_id, stage in ((mthr, None), (fhr, "組"), (rta, None)):
+            batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator", assembly_stage=stage)
+            complete_batch_for_test(batch_id)
+
+    mthr_job = client.get(f"/jobs/new?model_id={mthr}").get_data(as_text=True)
+    assert '<select name="assembly_stage" disabled>' in mthr_job
+    mthr_page = client.get("/center-height?category=five&series=mthr").get_data(as_text=True)
+    assert '<option value="five" selected>五軸</option>' in mthr_page
+    assert '<option value="mthr" selected>MTHR（四軸半）</option>' in mthr_page
+    assert "M17-01" in mthr_page and "F17-01" not in mthr_page and "T17-01" not in mthr_page
+    assert "F17-01" in client.get("/center-height?category=five&series=fhr").get_data(as_text=True)
+    assert "T17-01" in client.get("/center-height?category=tailstock&series=rta").get_data(as_text=True)
+    scanned = client.get("/center-height?category=four&series=ar&q=M17-01").get_data(as_text=True)
+    assert '<option value="five" selected>五軸</option>' in scanned
+    assert "M17-01" in scanned
+    all_page = client.get("/center-height?category=all&series=all").get_data(as_text=True)
+    assert '<option value="all" selected>全部</option>' in all_page
+    assert all(serial in all_page for serial in ("M17-01", "F17-01", "T17-01"))
+    five_page = client.get("/center-height?category=five&series=all").get_data(as_text=True)
+    assert "M17-01" in five_page and "F17-01" in five_page and "T17-01" not in five_page
+
+
+def test_excel_history_import_is_reversible_archive_and_replaces_measurements(client, app, monkeypatch):
+    from app import import_excel_history as importer
+    from app.inspection_export_layout import SOURCE_LAYOUTS
+
+    with app.app_context():
+        model_id = create_model("AR-170", "AR170", serial_prefix="P")
+        batch_id, _ = create_batch(model_id, 2026, 1, 1, "operator")
+        complete_batch_for_test(batch_id)
+        db = get_db()
+        machine = db.execute("SELECT id,product_serial FROM production_machine").fetchone()
+        layout = SOURCE_LAYOUTS[0]
+        values = [machine["product_serial"], None, "AR-170", None, None, 190.002]
+        monkeypatch.setattr(importer, "read_rows", lambda path: iter([(layout, 5, values)]))
+        stats = importer.import_workbook(db, "unused", apply=True)
+        assert stats["measurement_cells"] == 1
+        assert db.execute("SELECT center_height_microns FROM production_machine").fetchone()[0] == 190002
+        assert db.execute("SELECT COUNT(*) FROM excel_history_row").fetchone()[0] == 1
+    page = client.get("/center-height/history").get_data(as_text=True)
+    assert machine["product_serial"] in page
+
+
+def test_inspection_sheet_edits_only_selected_row(client, app):
+    with app.app_context():
+        model_id = create_model("AR-170", "AR170", serial_prefix="P")
+        batch_id, _ = create_batch(model_id, 2026, 1, 26, "operator")
+        complete_batch_for_test(batch_id)
+        machines = get_db().execute("SELECT id,product_serial FROM production_machine ORDER BY product_serial").fetchall()
+    last = machines[-1]["id"]
+    sheet = client.get(f"/center-height/sheet/{last}").get_data(as_text=True)
+    assert "第 2 / 2 頁" in sheet
+    assert 'name="center_height"' in sheet
+    response = client.post(f"/center-height/sheet/{last}/save", data={"center_height": "190.002", "operator_name": "檢測員"}, headers={"Accept": "application/json"})
+    assert response.status_code == 200 and response.json["ok"]
+    bad = client.post(f"/center-height/sheet/{last}/save", data={"center_height": "invalid"}, headers={"Accept": "application/json"})
+    assert bad.status_code == 400
+    with app.app_context():
+        assert get_db().execute("SELECT center_height_microns FROM production_machine WHERE id=?", (last,)).fetchone()[0] == 190002
+        assert get_db().execute("SELECT COUNT(*) FROM production_machine WHERE center_height_microns IS NOT NULL").fetchone()[0] == 1
+
+
+def test_inspection_pagination_keeps_filters(client, app):
+    with app.app_context():
+        model_id = create_model("AR-170", "AR170", serial_prefix="P")
+        batch_id, _ = create_batch(model_id, 2026, 1, 26, "operator")
+        complete_batch_for_test(batch_id)
+    first = client.get("/center-height?category=all&series=all").get_data(as_text=True)
+    second = client.get("/center-height?category=all&series=all&page=2").get_data(as_text=True)
+    assert first.count('class="inspection-model-link"') == 25
+    assert second.count('class="inspection-model-link"') == 1
+    assert "下一頁" in first and "上一頁" in second
+    assert "第 2 / 2 頁" in second
+
+
+def test_inspection_series_menu_sorts_english_names_and_keeps_other_last(client):
+    import json
+    import re
+
+    page = client.get("/center-height?category=four").get_data(as_text=True)
+    serialized = re.search(r"const inspectionSeries = (.*?);", page)
+    assert serialized is not None
+    browser_options = json.loads(serialized.group(1))
+    for options in browser_options.values():
+        assert options[-1][0].endswith("_other")
+        labels = [label for _, label in options[:-1]]
+        assert labels == sorted(labels, key=str.casefold)
+
+    rendered = page.split('id="inspection-series">', 1)[1].split("</select>", 1)[0]
+    rendered_keys = re.findall(r'<option value="([^"]+)"', rendered)
+    assert rendered_keys == ["all", *[key for key, _ in browser_options["four"]]]
+
+
+def test_inspection_export_matches_manufacturing_sheets_and_includes_unmeasured_serials(client, app):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from app.inspection_export_layout import SOURCE_LAYOUTS
+
+    with app.app_context():
+        hr = create_model("HR-255", "HR255", serial_prefix="E")
+        fhr = create_model("FHR-255CL", "FHR255CL", serial_prefix="S")
+        hr_batch, _ = create_batch(hr, 2026, 1, 2, "operator")
+        complete_batch_for_test(hr_batch)
+        unmeasured_batch, _ = create_batch(hr, 2026, 3, 1, "operator")
+        get_db().execute(
+            "UPDATE job_run SET manufacturing_year=NULL,created_at='2026-12-01T00:00:00+00:00' WHERE product_serial='E17-03'"
+        )
+        get_db().commit()
+        for stage in ("旋", "傾", "尾", "組"):
+            batch_id, _ = create_batch(fhr, 2026, 1, 1, "operator", assembly_stage=stage)
+            complete_batch_for_test(batch_id)
+        record_inspection_by_serial("E17-01", {"center_height": "190.002", "straightness": "0.006"}, "三次元")
+        hr_machine_id = get_db().execute(
+            "SELECT id FROM production_machine WHERE product_serial='E17-01'"
+        ).fetchone()[0]
+        mark_machine_painted(hr_machine_id, "2026-12-01", "admin")
+        order_id = create_sales_order("A-TEST", "", "admin", [(hr, 1)], customer_name="測試客戶")
+        order_line_id = get_db().execute(
+            "SELECT id FROM sales_order_line WHERE order_id=?", (order_id,)
+        ).fetchone()[0]
+        assign_machine(hr_machine_id, order_line_id, "admin")
+
+    page = client.get("/center-height?category=four&series=ar").get_data(as_text=True)
+    export_form = page.split('action="/center-height/export"', 1)[1].split("</form>", 1)[0]
+    assert '<option value="">全部系列</option>' in export_form
+    assert '<option value="hr">HR</option>' in export_form
+    assert '<optgroup label="四軸">' in export_form
+    assert '<optgroup label="五軸">' in export_form
+    assert '<optgroup label="尾座">' in export_form
+    assert 'type="hidden" name="series"' not in export_form
+    assert '<option value="2026">2026</option>' in page
+
+    full_response = client.get("/center-height/export?year=2026&scope=all")
+    assert full_response.status_code == 200
+    full = load_workbook(BytesIO(full_response.data), read_only=True, data_only=False)
+    assert full.sheetnames == [layout["name"] for layout in SOURCE_LAYOUTS]
+    hr_sheet = full["HR-255"]
+    assert [hr_sheet.cell(4, col).value for col in range(1, 19)] == [
+        header.replace("分度精度", "分割精度")
+        for header in next(layout["headers"] for layout in SOURCE_LAYOUTS if layout["name"] == "HR-255")
+    ]
+    assert [hr_sheet.cell(row, 1).value for row in (5, 6, 7)] == ["E17-01", "E17-02", "E17-03"]
+    assert hr_sheet["F5"].value == 190.002 and hr_sheet["G5"].value == 0.006
+    assert hr_sheet["B5"].value == "測試客戶" and hr_sheet["E5"].value == "A-TEST"
+    assert hr_sheet["F6"].value is None and hr_sheet["F7"].value is None
+    assert hr_sheet["D5"].value is None  # Warranty-card number is not held by this system.
+    assert full["FHR-五軸系列"].max_row == 3  # Four assembly stages make one serial row.
+    assert full["FHR-五軸系列"]["A3"].value == "S17-01"
+
+    single_response = client.get("/center-height/export?year=2026&series=hr")
+    single = load_workbook(BytesIO(single_response.data), read_only=True)
+    assert single.sheetnames == ["HR-255"]
+    assert single["HR-255"].max_row == 7
+
+
+def test_inspection_export_requires_workflow_password(app):
+    locked = app.test_client()
+    assert locked.get("/center-height/export?year=2026&scope=all").status_code == 302
 

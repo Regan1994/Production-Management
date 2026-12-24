@@ -2,7 +2,7 @@
 {% block content %}
 <h1>需要輸入密碼</h1>
 <section class="panel form-narrow">
-  <p class="muted">配單系統與中心高登錄需要密碼才能進入。</p>
+  <p class="muted">配單系統與三次元量測表需要密碼才能進入。</p>
   <form method="post" action="{{ url_for('main.workflow_unlock') }}">
     <input type="hidden" name="next" value="{{ next_path }}">
     <label>密碼<input type="password" name="password" required autofocus autocomplete="current-password"></label>

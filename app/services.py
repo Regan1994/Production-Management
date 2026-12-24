@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 from .db import get_db, migrate_production_management, utc_now
+from .inspection import profile_for_machine, CATEGORIES, PROFILES, SERIES_BY_CATEGORY, SERIES_PROFILE, category_for_model, clean_measurement, editable_fields, profile_for_model, series_for_model
 
 
 ALLOWED_SEMANTICS = {"unknown", "asset", "serial"}
@@ -264,6 +265,22 @@ def assembly_model_group(model_name):
     if name.startswith(R_TAILSTOCK_MODEL_PREFIXES):
         return "r"
     return "standard"
+
+
+
+def ttj_assembly_size_group(model_name):
+    """Group TTJ assembly choices by the shared physical tailstock size."""
+    match = re.match(r"^(?:A|H)?TTJ-(\d+)", (model_name or "").strip().upper())
+    if not match:
+        return "其他尺寸"
+    size = int(match.group(1))
+    if size in (210, 250, 255):
+        return "210／250／255（同一種機台）"
+    if size == 320:
+        return "320"
+    if size >= 400:
+        return "400 及以上（400 機台搭配墊高塊）"
+    return "其他尺寸（125／170）"
 
 
 def pairing_role_for_model(model_name):
@@ -724,10 +741,10 @@ def parse_center_height_microns(value):
 
 
 def list_center_height_machines(query=""):
-    """List painted physical machines, with role derived from their model name."""
+    """List completed physical machines, with role derived from their model name."""
     sync_production_management()
     params = []
-    where = "pm.painted_at IS NOT NULL"
+    where = "1=1"
     query = (query or "").strip()
     if query:
         where += " AND pm.product_serial LIKE ? COLLATE NOCASE"
@@ -752,6 +769,31 @@ def list_center_height_machines(query=""):
     ).fetchall()
 
 
+def inspection_list_details(machine_ids):
+    """Load common order and assembly completion details for the visible page."""
+    if not machine_ids:
+        return {}
+    placeholders = ",".join("?" for _ in machine_ids)
+    rows = get_db().execute(
+        f"""SELECT pm.id, COALESCE(j.finished_at, NULLIF(pm.completed_at, '')) AS finished_at, COALESCE(so.customer_name, pm.import_customer) AS customer_name, so.order_no
+            FROM production_machine pm
+            LEFT JOIN job_run j ON j.job_run_id=pm.source_job_run_id
+            LEFT JOIN machine_assignment ma ON ma.machine_id=pm.id AND ma.unassigned_at IS NULL
+            LEFT JOIN sales_order_line sol ON sol.id=ma.order_line_id
+            LEFT JOIN sales_order so ON so.id=sol.order_id
+            WHERE pm.id IN ({placeholders})""",
+        machine_ids,
+    )
+    return {
+        row["id"]: {
+            "customer": row["customer_name"],
+            "order": row["order_no"],
+            "completed_date": format_datetime(row["finished_at"])[:10] if row["finished_at"] else None,
+        }
+        for row in rows
+    }
+
+
 def get_center_height_machine_by_serial(product_serial):
     """Look up one physical machine for the inspection screen without mutating it."""
     product_serial = (product_serial or "").strip()
@@ -769,7 +811,7 @@ def get_center_height_machine_by_serial(product_serial):
               OR UPPER(pm.model_name_snapshot) LIKE 'TTJ-%'
             THEN 'tailstock' ELSE 'body' END AS pairing_role
         FROM production_machine pm
-        WHERE pm.product_serial=? COLLATE NOCASE AND pm.painted_at IS NOT NULL
+        WHERE pm.product_serial=? COLLATE NOCASE
         """,
         (product_serial,),
     ).fetchone()
@@ -788,14 +830,158 @@ def record_center_height_by_serial(product_serial, center_height, operator_name)
     ).fetchone()
     if not machine:
         raise ValueError("找不到機台製號")
-    if not machine["painted_at"]:
-        raise ValueError("請先登記噴漆完成後再輸入中心高度")
     now = utc_now()
     db.execute(
         "UPDATE production_machine SET center_height_microns=?,center_height_measured_at=?,center_height_measured_by=?,updated_at=? WHERE id=?",
         (microns, now, operator_name or "三次元", now, machine["id"]),
     )
     add_audit("measure_center_height", "production_machine", str(machine["id"]), {"center_height_microns": microns}, operator_name)
+    db.commit()
+    return machine
+
+
+def list_inspection_machines(query="", profile=""):
+    """Return completed machines with measurements for one column profile."""
+    machines = list_center_height_machines(query)
+    profiles = {profile_for_machine(m) for m in machines}
+    if query and len(profiles) == 1:
+        profile = next(iter(profiles))
+    elif profile not in PROFILES and profile != "all":
+        profile = next((key for key in PROFILES if key in profiles), "standard")
+    selected = [dict(m) for m in machines if profile == "all" or profile_for_machine(m) == profile]
+    ids = [m["id"] for m in selected]
+    values = {}
+    latest = {}
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        for row in get_db().execute(
+            f"SELECT machine_id,metric_key,value_text,updated_at,updated_by FROM machine_inspection_metric WHERE machine_id IN ({placeholders})",
+            batch,
+        ):
+            values.setdefault(row["machine_id"], {})[row["metric_key"]] = row["value_text"]
+            if row["machine_id"] not in latest or row["updated_at"] > latest[row["machine_id"]][0]:
+                latest[row["machine_id"]] = (row["updated_at"], row["updated_by"])
+    for machine in selected:
+        machine["measurements"] = values.get(machine["id"], {})
+        if machine["center_height_microns"] is not None:
+            machine["measurements"]["center_height"] = f'{machine["center_height_microns"] / 1000:.3f}'
+        metric_at, metric_by = latest.get(machine["id"], (None, None))
+        center_at = machine["center_height_measured_at"]
+        if center_at and (not metric_at or center_at >= metric_at):
+            machine["inspection_at"] = center_at
+            machine["inspection_by"] = machine["center_height_measured_by"]
+        else:
+            machine["inspection_at"] = metric_at
+            machine["inspection_by"] = metric_by
+    return selected, profile, [key for key in PROFILES if key in profiles] or ["standard"]
+
+
+def list_categorized_inspection_machines(query="", category="", series="", legacy_profile=""):
+    """Select one machine series while retaining its own measurement columns."""
+    candidates = list_center_height_machines(query)
+    exact_matches = [
+        machine for machine in candidates
+        if machine["product_serial"].casefold() == (query or "").strip().casefold()
+    ] if query else []
+    if len(exact_matches) == 1:
+        category = category_for_model(exact_matches[0]["model_name_snapshot"])
+        series = series_for_model(exact_matches[0]["model_name_snapshot"])
+    if not category and not series and legacy_profile:
+        legacy_match = next(
+            (machine for machine in candidates if profile_for_machine(machine) == legacy_profile),
+            None,
+        )
+        if legacy_match:
+            category = category_for_model(legacy_match["model_name_snapshot"])
+            series = series_for_model(legacy_match["model_name_snapshot"])
+    if category == "all":
+        machines, _, _ = list_inspection_machines(query, "all")
+        return machines, "all", "all", "all"
+    if category not in CATEGORIES:
+        category = next(
+            (key for key in CATEGORIES if any(category_for_model(machine["model_name_snapshot"]) == key for machine in candidates)),
+            "four",
+        )
+    if series == "all":
+        machines, _, _ = list_inspection_machines(query, "all")
+        return [m for m in machines if category_for_model(m["model_name_snapshot"]) == category], category, "all", "all"
+    if series not in SERIES_BY_CATEGORY[category]:
+        series = next(
+            (key for key in SERIES_BY_CATEGORY[category] if any(series_for_model(machine["model_name_snapshot"]) == key for machine in candidates)),
+            next(iter(SERIES_BY_CATEGORY[category])),
+        )
+    profile = SERIES_PROFILE[series]
+    machines, _, _ = list_inspection_machines(query, profile)
+    selected = [
+        machine for machine in machines
+        if category_for_model(machine["model_name_snapshot"]) == category
+        and series_for_model(machine["model_name_snapshot"]) == series
+    ]
+    return selected, category, series, profile
+
+
+
+def get_inspection_machine(machine_id):
+    """Load one completed machine with the same values shown in the list."""
+    sync_production_management()
+    row = get_db().execute(
+        "SELECT product_serial,model_name_snapshot FROM production_machine WHERE id=?",
+        (machine_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    profile = profile_for_machine(row)
+    machines, _, _ = list_inspection_machines(row["product_serial"], profile)
+    return next((machine for machine in machines if machine["id"] == machine_id), None)
+
+
+def record_inspection_by_serial(product_serial, measurements, operator_name):
+    """Save one completed machine's profile fields, regardless of paint status."""
+    product_serial = validate_text(product_serial, "機台製號")
+    operator_name = validate_text(operator_name, "量測人員")
+    db = get_db()
+    machine = db.execute(
+        "SELECT * FROM production_machine WHERE product_serial=? COLLATE NOCASE",
+        (product_serial,),
+    ).fetchone()
+    if machine is None:
+        raise ValueError("找不到已完成組裝報工的製號")
+    profile = profile_for_machine(machine)
+    allowed = editable_fields(profile)
+    cleaned = {key: clean_measurement(key, measurements.get(key)) for key in allowed}
+    now = utc_now()
+    before = {
+        row["metric_key"]: row["value_text"]
+        for row in db.execute("SELECT metric_key,value_text FROM machine_inspection_metric WHERE machine_id=?", (machine["id"],))
+    }
+    if "center_height" in allowed:
+        old_height = machine["center_height_microns"]
+        height = cleaned.pop("center_height")
+        microns = int(Decimal(height) * 1000) if height is not None else None
+        if microns != old_height:
+            db.execute(
+                "UPDATE production_machine SET center_height_microns=?,center_height_measured_at=?,center_height_measured_by=?,updated_at=? WHERE id=?",
+                (microns, now if microns is not None else None, operator_name if microns is not None else None, now, machine["id"]),
+            )
+    for key, value in cleaned.items():
+        if value is None:
+            db.execute("DELETE FROM machine_inspection_metric WHERE machine_id=? AND metric_key=?", (machine["id"], key))
+        else:
+            db.execute(
+                """INSERT INTO machine_inspection_metric(machine_id,metric_key,value_text,updated_at,updated_by)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(machine_id,metric_key) DO UPDATE SET
+                   value_text=excluded.value_text,updated_at=excluded.updated_at,updated_by=excluded.updated_by""",
+                (machine["id"], key, value, now, operator_name),
+            )
+    add_audit("measure_inspection", "production_machine", str(machine["id"]), {
+        "product_serial": product_serial,
+        "before": before,
+        "after": cleaned,
+        "center_height_before_microns": machine["center_height_microns"],
+        "center_height_after_microns": microns if "center_height" in allowed else machine["center_height_microns"],
+    }, operator_name)
     db.commit()
     return machine
 

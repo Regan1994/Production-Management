@@ -4,11 +4,19 @@
 <h1>建立{{ 'TTJ 系列尾座' if flow == 'ttj' else 'R 系列尾座' if flow == 'r' else '產品' }}報工批次</h1>
 <form method="post" action="{{ url_for('main.job_create') }}" class="panel form-wide">
   <input type="hidden" name="flow" value="{{ flow }}">
-  <p class="job-form-guide">{% if flow == 'ttj' %}選機型、填實際領到的製號、選組裝人員，即可建立報工。{% else %}選機型、填這批的起始與結束流水號、選組裝人員，即可建立報工。{% endif %}</p>
+  <p class="job-form-guide">{% if flow == 'ttj' %}先依機台尺寸找完整機型，再填實際領到的製號與組裝人員。L 字首無法判斷機型，請依本體或訂單確認。{% else %}選機型、填這批的起始與結束流水號、選組裝人員，即可建立報工。{% endif %}</p>
   <label>機型
     <select name="model_id" required onchange="location='{{ url_for('main.job_new', flow=flow) }}&model_id='+this.value">
       <option value="">請選擇</option>
-      {% for model in models %}<option value="{{ model.id }}" {% if selected_model|string == model.id|string %}selected{% endif %}>{{ model.model_name }}{% if flow != 'ttj' %} — {% if model.serial_prefix %}製號字首：{{ model.serial_prefix }}{% else %}未設定製號字首{% endif %}{% endif %}</option>{% endfor %}
+      {% if flow == 'ttj' %}
+      {% for group_name, group_models in ttj_model_groups %}
+      <optgroup label="{{ group_name }}">
+        {% for model in group_models %}<option value="{{ model.id }}" {% if selected_model|string == model.id|string %}selected{% endif %}>{{ model.model_name }}</option>{% endfor %}
+      </optgroup>
+      {% endfor %}
+      {% else %}
+      {% for model in models %}<option value="{{ model.id }}" {% if selected_model|string == model.id|string %}selected{% endif %}>{{ model.model_name }} — {% if model.serial_prefix %}製號字首：{{ model.serial_prefix }}{% else %}未設定製號字首{% endif %}</option>{% endfor %}
+      {% endif %}
     </select>
   </label>
   {% if flow == 'ttj' %}

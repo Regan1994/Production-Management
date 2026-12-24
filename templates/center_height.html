@@ -1,7 +1,102 @@
 {% extends 'base.html' %}
 {% block content %}
-<section class="page-heading"><p class="eyebrow">三次元</p><h1>中心高登錄</h1><p class="muted">掃描或輸入製號後，系統會依機型自動顯示本體／尾座分類；數值最多三位小數。</p></section>
-<section class="panel form-narrow"><h2>輸入量測值</h2><form method="post"><label>機台製號<input name="product_serial" value="{{ query }}" placeholder="例如：E27-01" autocomplete="off" required autofocus></label><label>中心高度<input name="center_height" inputmode="decimal" placeholder="例如：190.002" required></label><label>量測人員<input name="operator_name" value="三次元" required></label><button class="button primary">儲存中心高度</button></form></section>
-{% if selected_machine %}<section class="panel"><p class="eyebrow">已辨識製號</p><h2>{{ selected_machine.product_serial }}・{{ selected_machine.model_name_snapshot }}</h2><p>分類：<strong>{{ '尾座' if selected_machine.pairing_role == 'tailstock' else '本體' }}</strong></p></section>{% elif query %}<section class="panel"><p class="empty">找不到已噴漆入庫的製號，請確認製號或先完成入庫登記。</p></section>{% endif %}
-<section class="panel"><h2>已噴漆機台</h2><p class="muted">分類依機型名稱自動判定，不需由三次元人員選擇。</p><div class="table-wrap"><table><thead><tr><th>分類</th><th>機型</th><th>製號</th><th>中心高度</th><th>量測時間</th></tr></thead><tbody>{% for machine in machines %}<tr><td>{{ '本體' if machine.pairing_role == 'body' else '尾座' }}</td><td>{{ machine.model_name_snapshot }}</td><td>{{ machine.product_serial }}</td><td>{% if machine.center_height_microns is not none %}{{ '%.3f'|format(machine.center_height_microns / 1000) }}{% else %}<span class="pending-quantity">待量測</span>{% endif %}</td><td>{{ machine.center_height_measured_at or '—' }}</td></tr>{% else %}<tr><td colspan="5">目前沒有已噴漆的機台。</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="page-heading">
+  <p class="eyebrow">三次元</p>
+  <h1>量測登錄表</h1>
+  <a class="button small" href="{{ url_for('main.center_height_history') }}">查看 Excel 歷史匯入資料</a>
+  <p class="muted">以製號查找已完成組裝報工的機台。點選機型查看或編輯該台的量測值。</p>
+</section>
+{% if groups %}
+<section class="panel">
+  <h2>依機型分類</h2>
+  <div class="pagination">
+    {% for group in groups %}
+    <a class="button small" href="{{ url_for('main.center_height_sheet', machine_id=group.machine_id) }}">{{ group.name }}（{{ group.quantity }}）</a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+<section class="panel">
+  <form method="get" class="filters inspection-filters">
+    <label>量測大類
+      <select name="category" id="inspection-category">
+        {% for key, label in categories.items() %}
+        <option value="{{ key }}" {% if key == category %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>機型系列
+      <select name="series" id="inspection-series">
+        <option value="all" {% if series == "all" %}selected{% endif %}>全部系列</option>
+        {% for key, label in series_options_by_category.get(category, []) %}
+        <option value="{{ key }}" {% if key == series %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>製號
+      <input name="q" value="{{ query }}" placeholder="掃描或輸入製號" autocomplete="off" autofocus>
+    </label>
+    <button class="button">查詢</button>
+  </form>
+  <div class="inspection-export-section">
+    <h2>匯出製造表</h2>
+    <p class="muted">在這裡直接選擇匯出範圍，不受上方表格查詢影響。</p>
+    <form method="get" action="{{ url_for('main.center_height_export') }}" class="inspection-export-form">
+      <label>製造年度
+        <select name="year">
+          {% for year in export_years %}<option value="{{ year }}">{{ year }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>匯出系列
+        <select name="series">
+          <option value="">全部系列</option>
+          {% for group, options in series_options_by_category.items() %}
+          <optgroup label="{{ categories[group] }}">
+            {% for key, label in options %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+          </optgroup>
+          {% endfor %}
+        </select>
+      </label>
+      <button class="button primary">匯出製造表 Excel</button>
+    </form>
+  </div>
+  <div class="table-wrap">
+    <table class="inspection-table">
+      <thead><tr>
+        <th>製號</th><th>機型（點選編輯）</th><th>客戶</th><th>單號</th><th>完成日期</th>
+      </tr></thead>
+      <tbody>
+        {% for machine in machines %}
+        <tr>
+          <td class="inspection-serial">{{ machine.product_serial }}</td>
+          <td><a class="inspection-model-link" href="{{ url_for('main.center_height_sheet', machine_id=machine.id, q=query, category=category, series=series, page=page) }}">{{ machine.import_sheet or machine.model_name_snapshot }}</a></td>
+          <td>{{ details[machine.id].customer or '—' }}</td>
+          <td>{{ details[machine.id].order or '—' }}</td>
+          <td>{{ details[machine.id].completed_date or '—' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5">目前沒有符合條件的機台。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <nav class="pagination" aria-label="量測清單分頁">
+    <span>共 {{ total }} 台・每頁 25 台・第 {{ page }} / {{ page_count }} 頁</span>
+    {% if page > 1 %}
+    <a class="button small" href="{{ url_for('main.center_height', category=category, series=series, q=query, page=page - 1) }}">上一頁</a>
+    {% endif %}
+    {% if page < page_count %}
+    <a class="button small" href="{{ url_for('main.center_height', category=category, series=series, q=query, page=page + 1) }}">下一頁</a>
+    {% endif %}
+  </nav>
+</section>
+<script>
+  const inspectionSeries = {{ series_options_by_category | tojson }};
+  const categorySelect = document.getElementById('inspection-category');
+  const seriesSelect = document.getElementById('inspection-series');
+  categorySelect.addEventListener('change', () => {
+    const options = inspectionSeries[categorySelect.value] || [];
+    seriesSelect.replaceChildren(new Option("全部系列", "all"), ...options.map(([value, label]) => new Option(label, value)));
+  });
+</script>
 {% endblock %}

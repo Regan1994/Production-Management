@@ -1,0 +1,100 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="page-heading">
+  <p class="eyebrow">三次元・機型量測工作表</p>
+  <h1>{{ model }}</h1>
+  <p class="muted">直接在表格輸入。每列獨立儲存，Tab 切換欄位。</p>
+  <a class="button small" href="{{ url_for('main.center_height', category=return_category, series=return_series, q=return_query, page=return_page) }}">返回量測清單</a>
+</section>
+<section class="panel">
+  <div class="table-wrap">
+    <table class="inspection-table inspection-sheet">
+      <thead><tr>
+        <th>製號</th><th>完整型號</th>
+        {% for key in metric_keys %}<th>{{ fields[key][0] }}{% if key in calibration_fields %}<small>手動登錄</small>{% endif %}</th>{% endfor %}
+        <th>量測人員</th><th>儲存</th>
+      </tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr id="machine-{{ row.id }}" class="{% if row.id == machine_id %}sheet-selected{% endif %}">
+          <td class="inspection-serial">{{ row.product_serial }}</td><td>{{ row.model_name_snapshot }}</td>
+          {% for key in metric_keys %}
+          <td>
+            {% if key in editable_keys %}
+            <input form="row-{{ row.id }}" name="{{ key }}" aria-label="{{ row.product_serial }} {{ fields[key][0] }}" value="{{ row.measurements.get(key) or '' }}" {% if fields[key][1] != 'text' %}inputmode="decimal"{% endif %} autocomplete="off">
+            {% else %}
+            {{ row.measurements.get(key) or '—' }}
+            {% endif %}
+          </td>
+          {% endfor %}
+          <td><input form="row-{{ row.id }}" name="operator_name" aria-label="{{ row.product_serial }} 量測人員" value="{{ row.inspection_by or '三次元' }}" required></td>
+          <td>
+            <form id="row-{{ row.id }}" class="sheet-row-form" method="post" action="{{ url_for('main.center_height_sheet_save', machine_id=row.id) }}">
+              <button class="button small" type="submit">儲存</button>
+              <span class="sheet-feedback" role="status"></span>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <nav class="pagination" aria-label="工作表分頁">
+    <span>共 {{ total }} 台・第 {{ page }} / {{ page_count }} 頁</span>
+    {% for target, label in [(page - 1, '上一頁'), (page + 1, '下一頁')] %}
+      {% if target >= 1 and target <= page_count %}
+      <a class="button small" href="{{ url_for('main.center_height_sheet', machine_id=machine_id, sheet_page=target, category=return_category, series=return_series, q=return_query, page=return_page) }}">{{ label }}</a>
+      {% endif %}
+    {% endfor %}
+  </nav>
+</section>
+<script>
+(() => {
+  const forms = [...document.querySelectorAll('.sheet-row-form')];
+  const dirty = new Set();
+  for (const form of forms) {
+    const inputs = [...form.elements].filter(el => el.tagName === 'INPUT');
+    const feedback = form.querySelector('.sheet-feedback');
+    for (const input of inputs) {
+      input.addEventListener('input', () => {
+        dirty.add(form);
+        feedback.textContent = '尚未儲存';
+      });
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing) {
+          event.preventDefault();
+          const next = forms[forms.indexOf(form) + 1];
+          const target = next && [...next.elements].find(el => el.name === input.name);
+          if (target) target.focus();
+        }
+      });
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      button.disabled = true;
+      const data = new FormData(form);
+      const snapshot = JSON.stringify([...data.entries()]);
+      try {
+        const response = await fetch(form.action, {method: 'POST', body: data, headers: {Accept: 'application/json'}});
+        if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('請確認登入狀態');
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '儲存失敗');
+        if (snapshot === JSON.stringify([...new FormData(form).entries()])) {
+          dirty.delete(form);
+          feedback.textContent = '已儲存';
+        } else feedback.textContent = '尚未儲存';
+      } catch (error) {
+        feedback.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+  window.addEventListener('beforeunload', event => {
+    if (dirty.size) { event.preventDefault(); event.returnValue = ''; }
+  });
+  document.querySelector('.sheet-selected')?.scrollIntoView({block: 'nearest'});
+})();
+</script>
+{% endblock %}
