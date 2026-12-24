@@ -1247,7 +1247,7 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'class="brand" href="/assembly"' in assembly_page
     assert '<body class="assembly-theme assembly-home">' in assembly_page
     assert 'class="assembly-version"' in assembly_page
-    assert 'Update8-ReportPages-1224' in assembly_page
+    assert 'Update9-CompactPages-1224' in assembly_page
     assert '<body class="assembly-theme">' not in assignment_page
     assert 'Update6-TotalHours-1224' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page

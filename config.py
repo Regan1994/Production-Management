@@ -17,7 +17,7 @@ BACKUP_DIR = INSTANCE_DIR / "backups"
 
 class Config:
     # 更新發行版次時同步修改；格式為分支名稱（省略 Assembly- 前綴）+ MMDD。
-    APP_VERSION = "Update8-ReportPages-1224"
+    APP_VERSION = "Update9-CompactPages-1224"
     WORKFLOW_ACCESS_PASSWORD = os.environ.get("ASSEMBLY_ASSIGNMENT_WORKFLOW_PASSWORD", "12345")
     SECRET_KEY = os.environ.get("ASSEMBLY_ASSIGNMENT_SECRET_KEY") or os.environ.get("INTJR_SECRET_KEY", "intjr-local-development-key")
     PORTAL_SERVICE_KEY = os.environ.get("ASSEMBLY_PORTAL_SERVICE_KEY", "")

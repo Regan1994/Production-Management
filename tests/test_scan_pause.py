@@ -110,14 +110,13 @@ def test_report_separates_paused_and_product_groups(app, client):
         create_batch(model, 2026, 3, 1, "operator")
         assert not query_report({"status_group": "paused"})
     page = client.get("/reports").get_data(as_text=True)
-    assert "未完成（1）" in page
-    assert "已完成（2）" in page
-    assert "共 1 筆產品" in page
-    assert "共 2 筆產品" in client.get("/reports?detail_tab=finished").get_data(as_text=True)
+    assert "共 3 筆產品" in page
+    assert "產品明細分類" not in page
+    assert "共 2 筆產品" in client.get("/reports?status_group=finished").get_data(as_text=True)
     assert 'value="paused"' in page
 
 
-def test_report_tabs_paginate_25_and_preserve_filters(app, client):
+def test_report_mixed_statuses_paginate_25_and_preserve_filters(app, client):
     from html import unescape
 
     with app.app_context():
@@ -128,12 +127,18 @@ def test_report_tabs_paginate_25_and_preserve_filters(app, client):
         get_db().commit()
 
     first = client.get("/reports?model_name=HR-255").get_data(as_text=True)
-    assert "未完成（30）" in first and "已完成（28）" in first
+    assert "共 58 筆產品" in first
     assert first.count("<td>HR-255</td>") == 25
-    assert "第 1 / 2 頁" in first
-    assert "model_name=HR-255&detail_tab=incomplete&page=2" in unescape(first)
-    second = client.get("/reports?model_name=HR-255&detail_tab=incomplete&page=2").get_data(as_text=True)
-    assert second.count("<td>HR-255</td>") == 5
-    finished = client.get("/reports?model_name=HR-255&detail_tab=finished&page=2").get_data(as_text=True)
+    assert "第 1 / 3 頁" in first
+    assert 'class="report-pagination"' in first
+    assert 'aria-current="page">1</a>' in first
+    assert "model_name=HR-255&page=2" in unescape(first)
+    second = client.get("/reports?model_name=HR-255&page=2").get_data(as_text=True)
+    assert second.count("<td>HR-255</td>") == 25
+    assert 'aria-current="page">2</a>' in second
+    last = client.get("/reports?model_name=HR-255&page=3").get_data(as_text=True)
+    assert last.count("<td>HR-255</td>") == 8
+    assert "第 3 / 3 頁" in last
+    finished = client.get("/reports?status_group=finished&page=2").get_data(as_text=True)
     assert finished.count("<td>HR-255</td>") == 3
-    assert "第 2 / 2 頁" in finished
+    assert "status_group=finished&page=2" in unescape(finished)
