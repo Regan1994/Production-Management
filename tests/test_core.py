@@ -1016,7 +1016,7 @@ def test_v3_migration_preserves_legacy_job_and_foreign_keys(tmp_path):
         assert get_db().execute("PRAGMA foreign_key_check").fetchall() == []
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_id") == 0
         assert next(row["notnull"] for row in get_db().execute("PRAGMA table_info(job_run)") if row["name"] == "machine_no_snapshot") == 0
-        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 15
+        assert get_db().execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 16
 
 
 def test_center_height_tailstock_pairing_uses_prefixes_and_allows_cross_model_matches(app):
@@ -1114,7 +1114,7 @@ def test_dashboard_status_cards_and_report_duration(client, app):
         assert status_label("created") == "未完成"
         assert status_label("finished") == "已完成"
         assert format_duration(None, None, "created") == "-"
-        assert format_duration("2026-10-16T08:00:00+00:00", "2026-10-17T09:05:06+00:00", "finished") == "1日 01:05:06"
+        assert format_duration("2026-10-16T08:00:00+00:00", "2026-10-17T09:05:06+00:00", "finished") == "01:00:00"
         assert format_datetime("2026-10-19T03:15:20+00:00") == "2026-10-19 11:15:20"
 
     home = client.get("/assembly/overview")
@@ -1172,7 +1172,7 @@ def test_assembly_flow_selectors_and_model_groups(client, app):
     assert all(name in r_form for name in ("RT-135", "RTA-170", "RTH-255"))
     assert "ATTJ-170" not in r_form
     assert all(name in ttj_form for name in ("ATTJ-170", "HTTJ-170", "TTJ-170"))
-    assert "RT-135" not in ttj_form and ttj_form.count('<input name="serial_numbers"') == 30
+    assert "RT-135" not in ttj_form and ttj_form.count('<input name="serial_suffixes"') == 30
 
 
 def test_ttj_nonconsecutive_serial_batch_scans_as_one_batch(client, app):
@@ -1221,7 +1221,8 @@ def test_ttj_form_keeps_serials_on_validation_error(client, app):
     assert response.status_code == 400
     page = response.get_data(as_text=True)
     assert "第 2 格製號重複" in page
-    assert page.count('value="L17-03"') == 2
+    assert page.count('name="serial_suffixes" value="03"') == 2
+    assert 'name="serial_year" value="17"' in page
     with app.app_context():
         assert get_db().execute("SELECT COUNT(*) FROM production_batch").fetchone()[0] == 0
 
@@ -1246,9 +1247,9 @@ def test_brand_returns_to_the_current_system_home(client):
     assert 'class="brand" href="/assembly"' in assembly_page
     assert '<body class="assembly-theme assembly-home">' in assembly_page
     assert 'class="assembly-version"' in assembly_page
-    assert 'Update3-WindowNoCMD-1223' in assembly_page
+    assert 'Update6-TotalHours-1224' in assembly_page
     assert '<body class="assembly-theme">' not in assignment_page
-    assert 'Update3-WindowNoCMD-1223' not in assignment_page
+    assert 'Update6-TotalHours-1224' not in assignment_page
     assert 'href="/">回到首頁</a>' in assembly_page
 
 

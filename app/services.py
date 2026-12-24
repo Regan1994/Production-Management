@@ -9,8 +9,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
-from .db import get_db, migrate_production_management, utc_now
+from .db import ensure_ttj_combined_models, get_db, migrate_production_management, utc_now
 from .inspection import profile_for_machine, CATEGORIES, PROFILES, SERIES_BY_CATEGORY, SERIES_PROFILE, category_for_model, clean_measurement, editable_fields, profile_for_model, series_for_model
+from .ttj import TTJ_SERIES, canonical_ttj_model_name, ttj_series
+from .work_calendar import work_seconds
 
 
 ALLOWED_SEMANTICS = {"unknown", "asset", "serial"}
@@ -86,19 +88,15 @@ def assembly_stage_label(stage):
 def format_duration(started_at, finished_at, status=None):
     if not started_at:
         return "-"
-    if not finished_at:
-        return "進行中" if status == "started" else "-"
-    try:
-        started = datetime.fromisoformat(started_at)
-        finished = datetime.fromisoformat(finished_at)
-    except (TypeError, ValueError):
+    if not finished_at and status != "started":
         return "-"
-    seconds = max(0, int((finished - started).total_seconds()))
-    days, remainder = divmod(seconds, 86400)
-    hours, remainder = divmod(remainder, 3600)
+    try:
+        seconds = work_seconds(started_at, finished_at or datetime.now(timezone.utc))
+    except (TypeError, ValueError, OverflowError):
+        return "-"
+    hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-    return f"{days}日 {duration}" if days else duration
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def format_datetime(value):
@@ -160,6 +158,45 @@ def list_models(active_only=False):
     if active_only:
         sql += " WHERE is_active=1"
     return get_db().execute(sql + " ORDER BY sort_order, model_name").fetchall()
+
+
+def list_selectable_models(active_only=True):
+    """Offer combined basic TTJ models but retain detailed variants."""
+    models = list_models(active_only)
+    available_names = {model["model_name"].upper() for model in models}
+    return [
+        model for model in models
+        if model["model_name"].upper() == canonical_ttj_model_name(model["model_name"]).upper()
+        or canonical_ttj_model_name(model["model_name"]).upper() not in available_names
+    ]
+
+
+def compatible_model_ids(model_id):
+    """Include old basic IDs and the new combined ID for stock matching."""
+    db = get_db()
+    model = db.execute("SELECT model_name FROM model_master WHERE id=?", (model_id,)).fetchone()
+    if not model:
+        return []
+    canonical = canonical_ttj_model_name(model["model_name"]).upper()
+    if not ttj_series(model["model_name"]):
+        return [model_id]
+    return [
+        row["id"] for row in db.execute("SELECT id,model_name FROM model_master")
+        if canonical_ttj_model_name(row["model_name"]).upper() == canonical
+    ]
+
+
+def selectable_model_id(model_id):
+    """Store the combined ID for new basic TTJ order lines."""
+    db = get_db()
+    model = db.execute("SELECT id,model_name FROM model_master WHERE id=?", (model_id,)).fetchone()
+    if not model:
+        raise ValueError("找不到機型")
+    combined_name = canonical_ttj_model_name(model["model_name"])
+    if combined_name.upper() == model["model_name"].upper():
+        return model["id"]
+    combined = db.execute("SELECT id FROM model_master WHERE model_name=? COLLATE NOCASE", (combined_name,)).fetchone()
+    return combined["id"] if combined else model["id"]
 
 
 def list_assembly_workers(active_only=False):
@@ -305,6 +342,7 @@ def create_model(model_name, model_code=None, description="", operator_name="sys
         )
     except sqlite3.IntegrityError as exc:
         raise ValueError("機型代碼已存在") from exc
+    ensure_ttj_combined_models(db)
     add_audit("create", "model_master", str(cur.lastrowid), {"model_code": model_code}, operator_name)
     db.commit()
     return cur.lastrowid
@@ -327,6 +365,7 @@ def update_model(model_id, model_name, model_code=None, description="", is_activ
         db.execute("UPDATE model_master SET model_name=?,model_code=?,serial_prefix=?,pairing_role=?,pairing_group=?,description=?,is_active=?,updated_at=? WHERE id=?", (model_name, model_code, serial_prefix, pairing_role, pairing_group, description.strip(), int(bool(is_active)), utc_now(), model_id))
     except sqlite3.IntegrityError as exc:
         raise ValueError("機型代碼已存在") from exc
+    ensure_ttj_combined_models(db)
     add_audit("update", "model_master", str(model_id), {"model_code": model_code, "pairing_role": pairing_role, "pairing_group": pairing_group, "is_active": bool(is_active)}, operator_name)
     db.commit()
 
@@ -660,7 +699,7 @@ def list_order_lines(active_only=True, model_id=None, order_id=None, unassigned_
         params.append(order_id)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     having = "HAVING COUNT(ma.id) < sol.required_qty" if unassigned_only else ""
-    return get_db().execute(
+    rows = get_db().execute(
         f"""
         SELECT sol.*, so.order_no, so.notes, mm.model_name,
                COUNT(ma.id) AS assigned_qty,
@@ -676,6 +715,7 @@ def list_order_lines(active_only=True, model_id=None, order_id=None, unassigned_
         """,
         params,
     ).fetchall()
+    return rows
 
 
 def list_sales_orders(active_only=True):
@@ -694,7 +734,7 @@ def list_sales_orders(active_only=True):
 
 
 def list_order_assignments(order_id):
-    return get_db().execute(
+    rows = get_db().execute(
         """
         SELECT ma.id AS assignment_id, ma.order_line_id, pm.product_serial, pm.painted_at,
                mm.model_name
@@ -707,6 +747,7 @@ def list_order_assignments(order_id):
         """,
         (order_id,),
     ).fetchall()
+    return rows
 
 
 def get_sales_order(order_id):
@@ -715,16 +756,20 @@ def get_sales_order(order_id):
 
 def list_available_inventory_machines(model_id):
     sync_production_management()
+    model_ids = compatible_model_ids(model_id)
+    if not model_ids:
+        return []
+    placeholders = ",".join("?" for _ in model_ids)
     return get_db().execute(
-        """
+        f"""
         SELECT pm.*
         FROM production_machine pm
         LEFT JOIN machine_assignment active_assignment
           ON active_assignment.machine_id=pm.id AND active_assignment.unassigned_at IS NULL
-        WHERE pm.model_id=? AND pm.painted_at IS NOT NULL AND active_assignment.id IS NULL
+        WHERE pm.model_id IN ({placeholders}) AND pm.painted_at IS NOT NULL AND active_assignment.id IS NULL
         ORDER BY pm.painted_at, pm.product_serial
         """,
-        (model_id,),
+        model_ids,
     ).fetchall()
 
 
@@ -1028,13 +1073,15 @@ def get_tailstock_candidates(body_assignment_id):
     ).fetchone()
     if not tailstock_line:
         raise ValueError("此訂單沒有等待配對的相容尾座需求")
-    candidates = db.execute(
+    candidate_rows = db.execute(
         """
         SELECT tail.id AS tailstock_machine_id, tail.product_serial, tail.model_name_snapshot,
                tail.center_height_microns, sol.id AS tailstock_order_line_id,
+               order_model.model_name AS order_model_name,
                ABS(tail.center_height_microns-?) AS difference_microns
         FROM production_machine tail
-        JOIN sales_order_line sol ON sol.order_id=? AND sol.model_id=tail.model_id
+        JOIN sales_order_line sol ON sol.order_id=?
+        JOIN model_master order_model ON order_model.id=sol.model_id
         LEFT JOIN machine_assignment active_assignment
           ON active_assignment.machine_id=tail.id AND active_assignment.unassigned_at IS NULL
         LEFT JOIN machine_pairing active_pairing
@@ -1051,10 +1098,19 @@ def get_tailstock_candidates(body_assignment_id):
           AND (SELECT COUNT(*) FROM machine_assignment used
                WHERE used.order_line_id=sol.id AND used.unassigned_at IS NULL) < sol.required_qty
           AND ABS(tail.center_height_microns-?) <= 10
-        ORDER BY tail.product_serial
+        ORDER BY tail.product_serial, sol.id
         """,
         (body["center_height_microns"], body["order_id"], body["center_height_microns"]),
     ).fetchall()
+    candidates = []
+    used_tailstocks = set()
+    for row in candidate_rows:
+        if canonical_ttj_model_name(row["model_name_snapshot"]).upper() != canonical_ttj_model_name(row["order_model_name"]).upper():
+            continue
+        if row["tailstock_machine_id"] in used_tailstocks:
+            continue
+        used_tailstocks.add(row["tailstock_machine_id"])
+        candidates.append(dict(row))
     return body, candidates
 
 
@@ -1197,10 +1253,9 @@ def create_sales_order(order_no, notes, operator_name, lines=None, customer_name
                 raise ValueError("每個訂單機型都必須填寫正整數台數") from exc
             if required_qty < 1:
                 raise ValueError("每個訂單機型都必須填寫正整數台數")
+            model_id = selectable_model_id(model_id)
             if model_id in used_models:
                 raise ValueError("同一張訂單不可重複填寫相同機型")
-            if not db.execute("SELECT 1 FROM model_master WHERE id=?", (model_id,)).fetchone():
-                raise ValueError("找不到機型")
             used_models.add(model_id)
             db.execute("INSERT INTO sales_order_line(order_id,model_id,required_qty,created_at,updated_at) VALUES(?,?,?,?,?)", (order_id, model_id, required_qty, now, now))
     except sqlite3.IntegrityError as exc:
@@ -1252,15 +1307,18 @@ def update_sales_order_line(order_id, line_id, model_id, required_qty, operator_
     ).fetchone()
     if not line:
         raise ValueError("找不到有效訂單機型需求")
-    if not db.execute("SELECT 1 FROM model_master WHERE id=?", (model_id,)).fetchone():
-        raise ValueError("找不到機型")
+    if model_id != line["model_id"]:
+        model_id = selectable_model_id(model_id)
     assigned_qty = db.execute("SELECT COUNT(*) FROM machine_assignment WHERE order_line_id=? AND unassigned_at IS NULL", (line_id,)).fetchone()[0]
     if required_qty < assigned_qty:
         raise ValueError(f"此機型已有 {assigned_qty} 台完成配單，需求台數不可低於已配台數")
     if model_id != line["model_id"] and assigned_qty:
         raise ValueError("此機型已有配單；請先取消配單後，才可變更需求機型")
-    if db.execute("SELECT 1 FROM sales_order_line WHERE order_id=? AND model_id=? AND id<>?", (order_id, model_id, line_id)).fetchone():
-        raise ValueError("同一張訂單不可重複填寫相同機型")
+    if model_id != line["model_id"]:
+        compatible_ids = compatible_model_ids(model_id)
+        placeholders = ",".join("?" for _ in compatible_ids)
+        if db.execute(f"SELECT 1 FROM sales_order_line WHERE order_id=? AND model_id IN ({placeholders}) AND id<>?", (order_id, *compatible_ids, line_id)).fetchone():
+            raise ValueError("同一張訂單不可重複填寫相同機型")
     db.execute("UPDATE sales_order_line SET model_id=?,required_qty=?,updated_at=? WHERE id=?", (model_id, required_qty, utc_now(), line_id))
     add_audit("update", "sales_order_line", str(line_id), {"order_id": order_id, "model_id": model_id, "required_qty": required_qty}, operator_name)
     db.commit()
@@ -1350,8 +1408,11 @@ def add_sales_order_line(order_id, model_id, required_qty, operator_name):
     db = get_db()
     if not db.execute("SELECT 1 FROM sales_order WHERE id=? AND is_active=1", (order_id,)).fetchone():
         raise ValueError("找不到有效訂單")
-    if not db.execute("SELECT 1 FROM model_master WHERE id=?", (model_id,)).fetchone():
-        raise ValueError("找不到機型")
+    model_id = selectable_model_id(model_id)
+    compatible_ids = compatible_model_ids(model_id)
+    placeholders = ",".join("?" for _ in compatible_ids)
+    if db.execute(f"SELECT 1 FROM sales_order_line WHERE order_id=? AND model_id IN ({placeholders})", (order_id, *compatible_ids)).fetchone():
+        raise ValueError("同一張訂單的同一機型只能有一筆需求；請改用調整需求功能")
     now = utc_now()
     try:
         cursor = db.execute("INSERT INTO sales_order_line(order_id,model_id,required_qty,created_at,updated_at) VALUES(?,?,?,?,?)", (order_id, model_id, required_qty, now, now))
@@ -1367,7 +1428,7 @@ def assign_machine(machine_id, order_line_id, operator_name):
     line = db.execute("SELECT sol.*,so.order_no FROM sales_order_line sol JOIN sales_order so ON so.id=sol.order_id WHERE sol.id=? AND so.is_active=1", (order_line_id,)).fetchone()
     if not machine or not line:
         raise ValueError("找不到可配單的機台或有效訂單明細")
-    if machine["model_id"] != line["model_id"]:
+    if machine["model_id"] not in compatible_model_ids(line["model_id"]):
         raise ValueError("製號機型與訂單需求機型不一致")
     if is_tailstock_model(machine["model_name_snapshot"]):
         raise ValueError("尾座必須由訂單頁的中心高推薦完成配單")
@@ -1427,7 +1488,7 @@ def assign_machines(machine_ids, order_line_id, operator_name):
     if len(machines) != len(machine_ids):
         raise ValueError("部分機台不存在")
     for machine in machines:
-        if machine["model_id"] != line["model_id"]:
+        if machine["model_id"] not in compatible_model_ids(line["model_id"]):
             raise ValueError("選取的機台與訂單需求機型不一致")
         if is_tailstock_model(machine["model_name_snapshot"]):
             raise ValueError("尾座必須由訂單頁的中心高推薦完成配單")
@@ -1570,7 +1631,7 @@ def reassign_machine(assignment_id, new_order_line_id, operator_name, reason="�
     line = db.execute("SELECT sol.*,so.order_no FROM sales_order_line sol JOIN sales_order so ON so.id=sol.order_id WHERE sol.id=? AND so.is_active=1", (new_order_line_id,)).fetchone()
     if not line:
         raise ValueError("找不到有效訂單明細")
-    if machine["model_id"] != line["model_id"]:
+    if machine["model_id"] not in compatible_model_ids(line["model_id"]):
         raise ValueError("製號機型與訂單需求機型不一致")
     assigned_qty = db.execute(
         "SELECT COUNT(*) FROM machine_assignment WHERE order_line_id=? AND unassigned_at IS NULL",

@@ -4,23 +4,45 @@
 <h1>建立{{ 'TTJ 系列尾座' if flow == 'ttj' else 'R 系列尾座' if flow == 'r' else '產品' }}報工批次</h1>
 <form method="post" action="{{ url_for('main.job_create') }}" class="panel form-wide">
   <input type="hidden" name="flow" value="{{ flow }}">
-  <p class="job-form-guide">{% if flow == 'ttj' %}先依機台尺寸找完整機型，再填實際領到的製號與組裝人員。L 字首無法判斷機型，請依本體或訂單確認。{% else %}選機型、填這批的起始與結束流水號、選組裝人員，即可建立報工。{% endif %}</p>
+  <p class="job-form-guide">{% if flow == 'ttj' %}先選 TTJ、ATTJ 或 HTTJ，再選這批的機型。L 字首無法判斷機型，請依本體或訂單確認。{% else %}選機型、填這批的起始與結束流水號、選組裝人員，即可建立報工。{% endif %}</p>
+  {% if flow == 'ttj' %}
+  <fieldset class="ttj-model-picker">
+    <legend>機型</legend>
+    <div class="ttj-series-tabs" role="tablist" aria-label="尾座類別">
+      {% for series, base_models, detailed_models in ttj_model_groups %}
+      <button type="button" class="ttj-series-tab" data-series-tab="{{ series }}" aria-selected="{{ 'true' if selected_series == series else 'false' }}">{{ series }}</button>
+      {% endfor %}
+    </div>
+    {% for series, base_models, detailed_models in ttj_model_groups %}
+    <div class="ttj-series-panel" data-series-panel="{{ series }}" {% if selected_series != series %}hidden{% endif %}>
+      <div class="ttj-model-options">
+        {% for model in base_models %}
+        <label class="ttj-model-option"><input type="radio" name="model_id" value="{{ model.id }}" {% if selected_model == model.id %}checked{% endif %}><span>{{ model.model_name }}</span></label>
+        {% endfor %}
+      </div>
+      {% if detailed_models %}
+      <details class="ttj-detailed-models" {% if selected_model_record and selected_model_record in detailed_models %}open{% endif %}>
+        <summary>其他附加規格機型（{{ detailed_models|length }}）</summary>
+        <div class="ttj-model-options">
+          {% for model in detailed_models %}
+          <label class="ttj-model-option"><input type="radio" name="model_id" value="{{ model.id }}" {% if selected_model == model.id %}checked{% endif %}><span>{{ model.model_name }}</span></label>
+          {% endfor %}
+        </div>
+      </details>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </fieldset>
+  {% else %}
   <label>機型
     <select name="model_id" required onchange="location='{{ url_for('main.job_new', flow=flow) }}&model_id='+this.value">
       <option value="">請選擇</option>
-      {% if flow == 'ttj' %}
-      {% for group_name, group_models in ttj_model_groups %}
-      <optgroup label="{{ group_name }}">
-        {% for model in group_models %}<option value="{{ model.id }}" {% if selected_model|string == model.id|string %}selected{% endif %}>{{ model.model_name }}</option>{% endfor %}
-      </optgroup>
-      {% endfor %}
-      {% else %}
       {% for model in models %}<option value="{{ model.id }}" {% if selected_model|string == model.id|string %}selected{% endif %}>{{ model.model_name }} — {% if model.serial_prefix %}製號字首：{{ model.serial_prefix }}{% else %}未設定製號字首{% endif %}</option>{% endfor %}
-      {% endif %}
     </select>
   </label>
+  {% endif %}
   {% if flow == 'ttj' %}
-  <p class="muted">請輸入已噴漆、已領料準備組裝的本體製號。製號沿用本體打上的完整製號，不依流水號推算。</p>
+  <p class="muted">請依已噴漆本體上的完整製號填寫。這批共用 L 後的年號，橫線後的流水號逐台輸入。</p>
   {% endif %}
   {% if flow != 'ttj' %}
   <label>組裝階段
@@ -48,12 +70,14 @@
   {% else %}
   <div class="serial-entry">
     <div class="serial-entry-heading"><strong>本批完整製號（最多 30 台）</strong><span id="serial-count" class="muted" aria-live="polite">目前 0 台</span></div>
-    <p class="muted">每格填一台本體上的完整製號；未使用的格子留空。同一批只選一種最終機型。</p>
+    <label class="ttj-shared-year">共用年號 <span class="job-serial-parts"><span class="job-serial-prefix">L</span><input id="ttj-year" name="serial_year" value="{{ serial_year }}" type="text" inputmode="numeric" pattern="[0-9]{1,2}" maxlength="2" placeholder="17" aria-label="共用年號"><span>-</span></span></label>
+    <p class="muted">年號填一次，套用到下方每台。每格只填橫線後的流水號；未使用的格子留空。</p>
     <div class="serial-entry-grid">
       {% for number in range(1, 31) %}
-      <label><span>第 {{ number }} 台</span><input name="serial_numbers" value="{{ serial_values[number - 1] }}" {% if number <= 2 %}placeholder="例如 {{ 'L17-03' if number == 1 else 'L17-08' }}" {% endif %}autocomplete="off" maxlength="80"></label>
+      <label><span>第 {{ number }} 台</span><span class="ttj-serial-field"><span class="ttj-serial-prefix">L{{ serial_year or '__' }}-</span><input name="serial_suffixes" value="{{ serial_values[number - 1] }}" {% if number <= 2 %}placeholder="例如 {{ '03' if number == 1 else '08' }}" {% endif %}inputmode="numeric" autocomplete="off" maxlength="76" aria-label="第 {{ number }} 台流水號"></span></label>
       {% endfor %}
     </div>
+    <p id="ttj-serial-preview" class="muted" aria-live="polite">完整製號預覽會顯示在這裡</p>
   </div>
   {% endif %}
   <label>組裝人員
@@ -67,12 +91,28 @@
 </form>
 <script>
   (() => {
-    const serialInputs = [...document.querySelectorAll('input[name="serial_numbers"]')];
+    const tabs = [...document.querySelectorAll('[data-series-tab]')];
+    const panels = [...document.querySelectorAll('[data-series-panel]')];
+    tabs.forEach(tab => tab.addEventListener('click', () => {
+      tabs.forEach(item => item.setAttribute('aria-selected', String(item === tab)));
+      panels.forEach(panel => { panel.hidden = panel.dataset.seriesPanel !== tab.dataset.seriesTab; });
+      document.querySelectorAll('.ttj-model-option input').forEach(input => { input.checked = false; });
+    }));
+    const serialInputs = [...document.querySelectorAll('input[name="serial_suffixes"]')];
     if (serialInputs.length) {
       const count = document.getElementById('serial-count');
-      const updateCount = () => { count.textContent = `目前 ${serialInputs.filter(input => input.value.trim()).length} 台`; };
-      serialInputs.forEach(input => input.addEventListener('input', updateCount));
-      updateCount();
+      const year = document.getElementById('ttj-year');
+      const preview = document.getElementById('ttj-serial-preview');
+      const updateSerials = () => {
+        const yearCode = year.value.trim();
+        document.querySelectorAll('.ttj-serial-prefix').forEach(prefix => { prefix.textContent = `L${yearCode || '__'}-`; });
+        const suffixes = serialInputs.map(input => input.value.trim()).filter(Boolean);
+        count.textContent = `目前 ${suffixes.length} 台`;
+        preview.textContent = suffixes.length ? (yearCode ? suffixes.map(suffix => `L${yearCode}-${suffix}`).join('、') : '請先填寫共用年號') : '完整製號預覽會顯示在這裡';
+      };
+      year.addEventListener('input', updateSerials);
+      serialInputs.forEach(input => input.addEventListener('input', updateSerials));
+      updateSerials();
       return;
     }
     const start = document.getElementById('starting-number');

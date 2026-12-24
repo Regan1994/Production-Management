@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 
 from flask import current_app, g
 
+from .ttj import TTJ_COMBINED_GROUPS
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -289,6 +291,8 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (14, utc_now()))
     migrate_serial_prefix_non_s_casing(db)
     db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (15, utc_now()))
+    ensure_ttj_combined_models(db)
+    db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (16, utc_now()))
     if needs_batch_mode_migration:
         db.execute("UPDATE app_settings SET value='batch', updated_at=? WHERE key='batch_scan_mode'", (utc_now(),))
     db.execute(
@@ -301,6 +305,27 @@ def init_db():
     )
     db.execute("DELETE FROM app_settings WHERE key IN ('access_password_hash', 'access_password_enabled')")
     db.commit()
+
+
+def ensure_ttj_combined_models(db):
+    """Add selectable combined models while keeping existing records intact."""
+    now = utc_now()
+    for combined_name, basic_names in TTJ_COMBINED_GROUPS:
+        if db.execute("SELECT 1 FROM model_master WHERE model_name=? COLLATE NOCASE", (combined_name,)).fetchone():
+            continue
+        placeholders = ",".join("?" for _ in basic_names)
+        source = db.execute(
+            f"SELECT is_active FROM model_master WHERE model_name COLLATE NOCASE IN ({placeholders}) ORDER BY is_active DESC LIMIT 1",
+            basic_names,
+        ).fetchone()
+        if source is None:
+            continue
+        db.execute(
+            """INSERT INTO model_master(
+                model_name,model_code,serial_prefix,pairing_role,description,is_active,created_at,updated_at
+            ) VALUES(?,?,?,'none',?,?,?,?)""",
+            (combined_name, "GROUP-" + combined_name, "L", "共用基本機型", source["is_active"], now, now),
+        )
 
 
 def migrate_production_management(db):

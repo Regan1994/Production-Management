@@ -3,6 +3,7 @@ import json
 import hmac
 import secrets
 import sqlite3
+import re
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
@@ -11,11 +12,12 @@ from flask import Blueprint, abort, current_app, flash, jsonify, redirect, rende
 
 from .barcode import code128_svg
 from .db import get_db
-from .services import inspection_list_details
+from .services import inspection_list_details, selectable_model_id
 from .inspection import profile_for_machine, CALIBRATION_FIELDS, CATEGORIES, FIELDS, PROFILES, SERIES_OPTIONS_BY_CATEGORY, category_for_model, editable_fields, profile_for_model, series_for_model
 from .inspection_export import available_inspection_years, export_inspection_workbook
 from .inspection_export_layout import SOURCE_LAYOUTS
-from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_inspection_machine, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_categorized_inspection_machines, list_center_height_machines, list_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, record_inspection_by_serial, list_inspection_machines, reassign_machine, restore_database, scan, set_assembly_worker_active, summarize_report_by_operator, ttj_assembly_size_group, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line
+from .services import ASSEMBLY_STAGES, DEBUG_CLEAR_CHOICES, add_sales_order_line, assembly_model_group, assign_machine, assign_machines, backup_database, cancel_sales_order, clear_debug_data, complete_batch_for_test, correct_actual_qty, create_assembly_worker, create_batch, create_model, create_sales_order, create_serial_list_batch, debug_clear_counts, delete_assembly_worker, delete_batch, delete_model, delete_sales_order_line, delete_sales_order, ensure_barcodes, export_xlsx, get_assembly_worker, get_batch, get_center_height_machine_by_serial, get_inspection_machine, get_job, get_order_tailstock_recommendations, get_sales_order, get_tailstock_candidates, is_five_axis_model, list_assembly_workers, list_available_inventory_machines, list_categorized_inspection_machines, list_center_height_machines, list_models, list_selectable_models, list_order_assignments, list_order_lines, list_pending_tailstock_pairings, list_recent_batches, list_report_operators, list_sales_orders, mark_machine_painted, mark_machine_painted_by_serial, mark_machines_painted, pair_tailstock, parse_payload, production_inventory, query_report, record_center_height_by_serial, record_inspection_by_serial, list_inspection_machines, reassign_machine, restore_database, scan, set_assembly_worker_active, summarize_report_by_operator, unassign_machine, unpair_tailstock, update_assembly_worker, update_model, update_production_machine_note, update_sales_order, update_sales_order_line
+from .ttj import TTJ_SERIES, ttj_series
 
 bp = Blueprint("main", __name__)
 
@@ -196,19 +198,33 @@ def job_new():
     return render_job_form(flow, model_id)
 
 
-def render_job_form(flow, model_id, serial_text="", chosen_worker=""):
-    models = [model for model in list_models(True) if assembly_model_group(model["model_name"]) == flow]
+def render_job_form(flow, model_id, serial_text="", chosen_worker="", serial_year=None, serial_suffixes=None):
+    source_models = list_selectable_models() if flow == "ttj" else list_models(True)
+    models = [model for model in source_models if assembly_model_group(model["model_name"]) == flow]
     ttj_model_groups = []
     if flow == "ttj":
-        grouped = {}
+        grouped = {series: [] for series in TTJ_SERIES}
         for model in models:
-            grouped.setdefault(ttj_assembly_size_group(model["model_name"]), []).append(model)
-        order = ("210／250／255（同一種機台）", "320", "400 及以上（400 機台搭配墊高塊）", "其他尺寸（125／170）", "其他尺寸")
-        ttj_model_groups = [(label, grouped[label]) for label in order if label in grouped]
+            grouped[ttj_series(model["model_name"])].append(model)
+        ttj_model_groups = [
+            (
+                series,
+                [model for model in grouped[series] if re.fullmatch(r"(?:A|H)?TTJ-\d+[A-Z]?(?:/\d+[A-Z]?)*", model["model_name"], re.IGNORECASE)],
+                [model for model in grouped[series] if not re.fullmatch(r"(?:A|H)?TTJ-\d+[A-Z]?(?:/\d+[A-Z]?)*", model["model_name"], re.IGNORECASE)],
+            )
+            for series in TTJ_SERIES if grouped[series]
+        ]
     selected = next((model for model in models if str(model["id"]) == str(model_id)), None)
-    serial_values = serial_text.split("\n")[:30] if serial_text else []
+    serial_values = list(serial_suffixes[:30]) if serial_suffixes is not None else (serial_text.split("\n")[:30] if serial_text else [])
+    if serial_suffixes is None and flow == "ttj" and serial_values:
+        matches = [re.fullmatch(r"L(\d{1,2})-(.+)", value.strip(), re.IGNORECASE) if value.strip() else None for value in serial_values]
+        years = {match.group(1) for match in matches if match}
+        if len(years) == 1 and all(match or not value.strip() for match, value in zip(matches, serial_values)):
+            serial_year = years.pop()
+            serial_values = [match.group(2) if match else "" for match in matches]
     serial_values.extend([""] * (30 - len(serial_values)))
-    return render_template("job_new.html", models=models, ttj_model_groups=ttj_model_groups, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, flow=flow, serial_values=serial_values, chosen_worker=chosen_worker)
+    selected_series = ttj_series(selected["model_name"]) if selected else (ttj_model_groups[0][0] if ttj_model_groups else None)
+    return render_template("job_new.html", models=models, ttj_model_groups=ttj_model_groups, workers=list_assembly_workers(True), selected_model=selected["id"] if selected else None, selected_model_record=selected, selected_series=selected_series, is_five_axis=bool(selected and is_five_axis_model(selected)), assembly_stages=ASSEMBLY_STAGES, flow=flow, serial_values=serial_values, serial_year=serial_year or "", chosen_worker=chosen_worker)
 
 
 @bp.get("/jobs/tailstock")
@@ -228,7 +244,15 @@ def job_create():
         if not worker:
             raise ValueError("請先選擇有效的組裝人員；如清單沒有該人員，請先新增組裝人員")
         if flow == "ttj":
-            serial_text = "\n".join(request.form.getlist("serial_numbers")) if "serial_numbers" in request.form else request.form.get("serials")
+            model_id = selectable_model_id(model_id)
+            if "serial_suffixes" in request.form:
+                suffixes = request.form.getlist("serial_suffixes")
+                year = request.form.get("serial_year", "").strip()
+                if any(suffix.strip() for suffix in suffixes) and (not year.isdecimal() or not 1 <= int(year) <= 99):
+                    raise ValueError("請輸入 1 至 99 的共用年號，例如 17")
+                serial_text = "\n".join(f"L{int(year):02d}-{suffix.strip()}" if suffix.strip() else "" for suffix in suffixes)
+            else:
+                serial_text = "\n".join(request.form.getlist("serial_numbers")) if "serial_numbers" in request.form else request.form.get("serials")
             batch_id, _ = create_serial_list_batch(model_id, serial_text, worker["name"])
         else:
             starting_number = int(request.form.get("starting_number", ""))
@@ -249,6 +273,8 @@ def job_create():
     except (ValueError, KeyError) as exc:
         flash(str(exc), "error")
         if request.form.get("flow") == "ttj":
+            if "serial_suffixes" in request.form:
+                return render_job_form("ttj", request.form.get("model_id"), chosen_worker=request.form.get("operator_name", ""), serial_year=request.form.get("serial_year", ""), serial_suffixes=request.form.getlist("serial_suffixes")), 400
             serial_text = "\n".join(request.form.getlist("serial_numbers")) if "serial_numbers" in request.form else request.form.get("serials", "")
             return render_job_form("ttj", request.form.get("model_id"), serial_text, request.form.get("operator_name", "")), 400
         return redirect(url_for("main.job_new", flow=request.form.get("flow", "standard"), model_id=request.form.get("model_id")))
@@ -657,7 +683,7 @@ def orders():
 def order_new():
     if request.method == "POST":
         return create_order_from_request("main.order_new")
-    return render_template("order_new.html", models=list_models(True))
+    return render_template("order_new.html", models=list_selectable_models())
 
 
 @bp.post("/orders")
@@ -687,7 +713,7 @@ def order_edit(order_id):
         "order_edit.html",
         order=order,
         lines=list_order_lines(order_id=order_id),
-        models=list_models(True),
+        models=list_selectable_models(),
         assignments_by_line=assignments_by_line,
     )
 
